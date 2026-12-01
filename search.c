@@ -17,13 +17,13 @@ static int ActivePieceJitter[5] = { 0, 0, 0, 0, 0 };
 static int HasActivePieceJitter = 0;
 
 static const Personality Personalities[PERS_COUNT] = {
-    // name         matB keepP keepQ kAtk kSaf bPair pStr pass contempt clamp
-    { "Standard",     0,    0,    0,   0,   0,    0,   0,   0,    0,     0 },
-    { "Aggressive", -10,   +6,  +35,  14,   0,  +10,   0,   0,  +30,   175 },
-    { "Defensive",   +6,   -5,  -35,   0,  16,    0, +18,   0,  -25,   160 },
-    { "Positional",  -8,    0,    0,   0,   5,  +32, +22, +20,  +10,   165 },
-    { "Endgame",     +4,   -9,  -50,   0,   4,  +24, +14, +75,  +25,   175 },
-    { "Savage",     -22,   +8,  +45,  24,  -4,   +8,   0,   0,  +50,   260 },
+    // name         matB keepP keepQ kAtk trop strm oppC kSaf bPair pStr pass contempt clamp
+    { "Standard",     0,    0,    0,   0,   0,   0,   0,   0,    0,   0,   0,    0,     0 },
+    { "Aggressive", -10,   +6,  +35,  14,   4,   9, +18,   0,  +10,   0,   0,  +30,   175 },
+    { "Defensive",   +6,   -5,  -35,   0,   0,   0, -15,  16,    0, +18,   0,  -25,   160 },
+    { "Positional",  -8,    0,    0,   0,   0,   0,   0,   5,  +32, +22, +20,  +10,   165 },
+    { "Endgame",     +4,   -9,  -50,   0,   0,   0,   0,   4,  +24, +14, +75,  +25,   175 },
+    { "Savage",     -22,   +8,  +45,  24,   7,  15, +35,  -4,   +8,   0,   0,  +50,   260 },
 };
 
 int ActivePersonalityId = PERS_STANDARD;
@@ -527,6 +527,63 @@ static void ComputeKingFeatures(const Board *pos, int targetSide, U64 occ, int p
     *outCastledShield = (shield * phase) / 24;
 }
 
+// Enemy-Wing Pawn Storm + King Tropism + Opposite-Side Castling
+static int ComputeAttackDrive(const Board *pos, const Personality *pers, int phase) {
+    if (phase <= 4) return 0;
+    int enemy = RootSide ^ 1;
+    int eksq = (int)pos->king_sq[enemy];
+    int mksq = (int)pos->king_sq[RootSide];
+    if (eksq < 0 || eksq >= 64 || mksq < 0 || mksq >= 64) return 0;
+
+    int ekf = eksq % 8, ekr = eksq / 8;
+    int mkf = mksq % 8, mkr = mksq / 8;
+    int score = 0;
+
+    // Opposite-side castling bonus / penalty
+    int oppCastled = (abs(mkf - ekf) >= 3) &&
+                     ((RootSide == WHITE) ? (mkr <= 1 && ekr >= 6) : (mkr >= 6 && ekr <= 1));
+    if (oppCastled && pers->oppCastle != 0) {
+        score += (pers->oppCastle * phase) / 24;
+    }
+
+    // Pawn storm on the 3 files around the enemy king
+    if (pers->pawnStorm > 0) {
+        static const int stormRank[8] = { 0, 0, 0, 1, 3, 6, 4, 0 };
+        U64 stormFiles = FileMask[ekf];
+        if (ekf > 0) stormFiles |= FileMask[ekf - 1];
+        if (ekf < 7) stormFiles |= FileMask[ekf + 1];
+
+        U64 myPawns = pos->pieces[RootSide == WHITE ? P : p] & stormFiles;
+        int stormUnits = 0;
+        while (myPawns) {
+            int sq = __builtin_ctzll(myPawns);
+            myPawns &= myPawns - 1;
+            int relR = (RootSide == WHITE) ? (sq / 8) : (7 - (sq / 8));
+            stormUnits += stormRank[relR];
+        }
+        int mult = oppCastled ? 3 : 2;
+        score += (stormUnits * pers->pawnStorm * mult * phase) / 48;
+    }
+
+    // King tropism: pull N/B/R/Q steadily toward enemy king
+    if (pers->kingTropism > 0) {
+        static const int tropW[4] = { 2, 1, 2, 3 }; // N, B, R, Q
+        int base = (RootSide == WHITE) ? P : p;
+        int tropUnits = 0;
+        for (int t = 0; t < 4; ++t) {
+            U64 bb = pos->pieces[base + 1 + t];
+            while (bb) {
+                int sq = __builtin_ctzll(bb);
+                bb &= bb - 1;
+                int dist = abs((sq % 8) - ekf) + abs((sq / 8) - ekr);
+                if (dist < 6) tropUnits += (6 - dist) * tropW[t];
+            }
+        }
+        score += (tropUnits * pers->kingTropism * phase) / 48;
+    }
+    return score;
+}
+
 static inline int SoftClamp(int x, int limit) {
     if (limit <= 0) return 0;
     int ax = (x < 0) ? -x : x;
@@ -594,6 +651,11 @@ static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
             // Reduced sensitivity to enemy attackers without rewarding own shield damage
             rootBonus -= pers->kingSafety * ownQuad;
         }
+    }
+
+    // 2b. Directional Attack Drive (Opposite-side castling, Pawn storm, King tropism)
+    if (pers->oppCastle != 0 || pers->pawnStorm > 0 || pers->kingTropism > 0) {
+        rootBonus += ComputeAttackDrive(pos, pers, phase);
     }
 
     // 3. Bishop pair (symmetric)

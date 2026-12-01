@@ -122,6 +122,9 @@ typedef struct {
     int keepPieces;       // per minor/rook phase unit (+ anchors to myPhase, - anchors to enemyPhase)
     int keepQueens;       // per Queen (+ keeps own Q, - trades off enemy Q)
     int kingAttack;       // quadratic enemy king-ring attack multiplier
+    int kingTropism;      // proximity of own N/B/R/Q to enemy king
+    int pawnStorm;        // own pawns advancing on enemy king's 3 files
+    int oppCastle;        // bonus/penalty for opposite-side castling
     int kingSafety;       // own king safety (enemy attackers + castled shield + open files)
     int bishopPair;       // extra cp for bishop pair
     int pawnStruct;       // symmetric penalty for doubled/isolated pawns
