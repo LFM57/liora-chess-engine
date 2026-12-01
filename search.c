@@ -17,19 +17,34 @@ static int ActivePieceJitter[5] = { 0, 0, 0, 0, 0 };
 static int HasActivePieceJitter = 0;
 
 static const Personality Personalities[PERS_COUNT] = {
-    // name          mat  pos  keep kAtk kSaf bPair pStr pass adv  contempt
-    { "Standard",    100, 100,   0,   0,   0,    0,   0,   0,  0,    0 },
-    { "Aggressive",   96, 108,  +3, +10,   0,   +5,   0,   0, +5,  +25 },
-    { "Defensive",   115,  88,  -3,  -4, +16,    0, +10,   0, -4,  -25 },
-    { "Positional",   96, 112,   0,   0,  +4,  +18, +10, +12,  0,  +10 },
-    { "Endgame",     105, 110,  -6,  -5,  +4,  +15,  +8, +35,  0,  +20 },
-    { "Savage",       86, 116,  +4, +18,  -6,    0,  -5,   0, +9,  +45 },
+    // name          mat  pos keepP keepQ kAtk kSaf bPair pStr pass adv  contempt
+    { "Standard",    100, 100,   0,    0,   0,   0,    0,   0,   0,  0,    0 },
+    { "Aggressive",   96, 108,  +6,  +35, +10,   0,   +5,   0,   0, +5,  +30 },
+    { "Defensive",   115,  88,  -5,  -35,  -4, +16,    0, +10,   0, -4,  -25 },
+    { "Positional",   96, 112,   0,    0,   0,  +4,  +18, +10, +12,  0,  +10 },
+    { "Endgame",     105, 110,  -9,  -50,  -5,  +4,  +15,  +8, +35,  0,  +25 },
+    { "Savage",       86, 116,  +8,  +45, +18,  -6,    0,  -5,   0, +9,  +50 },
 };
 
 int ActivePersonalityId = PERS_STANDARD;
 const Personality *ActivePersonality = &Personalities[PERS_STANDARD];
 int RootSide = WHITE;
 int LastRootSide = -1;
+static int RootMyPhase = 0;
+static int RootEnemyPhase = 0;
+static int RootMyQueen = 0;
+static int RootEnemyQueen = 0;
+static int LastRootMyPhase = -1;
+static int LastRootEnemyPhase = -1;
+static int LastRootMyQueen = -1;
+static int LastRootEnemyQueen = -1;
+
+static int ComputeSideMinorRookPhase(const Board *pos, int side) {
+    int base = (side == WHITE) ? P : p;
+    return __builtin_popcountll(pos->pieces[base + N]) +
+           __builtin_popcountll(pos->pieces[base + B]) +
+           2 * __builtin_popcountll(pos->pieces[base + R]);
+}
 
 static int EqualsIgnoreCaseAscii(const char *a, const char *b) {
     if (!a || !b) return 0;
@@ -516,9 +531,24 @@ static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
     int rootBonus = 0;
     int whiteBonus = 0;
 
-    // 1. Trade preference (keepPieces)
+    // 1. Root-anchored trade preferences (split myPhase vs enemyPhase, separate keepQueens)
     if (pers->keepPieces != 0) {
-        rootBonus += pers->keepPieces * phase;
+        if (pers->keepPieces > 0) {
+            int myPhase = ComputeSideMinorRookPhase(pos, RootSide);
+            rootBonus += pers->keepPieces * (myPhase - RootMyPhase);
+        } else {
+            int enemyPhase = ComputeSideMinorRookPhase(pos, RootSide ^ 1);
+            rootBonus += pers->keepPieces * (enemyPhase - RootEnemyPhase);
+        }
+    }
+    if (pers->keepQueens != 0) {
+        if (pers->keepQueens > 0) {
+            int myQueen = __builtin_popcountll(pos->pieces[RootSide == WHITE ? Q : q]);
+            rootBonus += pers->keepQueens * (myQueen - RootMyQueen);
+        } else {
+            int enemyQueen = __builtin_popcountll(pos->pieces[RootSide == WHITE ? q : Q]);
+            rootBonus += pers->keepQueens * (enemyQueen - RootEnemyQueen);
+        }
     }
 
     // 2. Asymmetric King Attack vs. King Safety
@@ -699,6 +729,10 @@ void InitTT(int mb) {
 void ClearTT() {
     TTAge = 0;
     LastRootSide = -1;
+    LastRootMyPhase = -1;
+    LastRootEnemyPhase = -1;
+    LastRootMyQueen = -1;
+    LastRootEnemyQueen = -1;
     if (!TranspositionTable.clusters) return;
     for(int i = 0; i < TranspositionTable.numClusters; ++i) {
         for(int j = 0; j < TT_CLUSTER_SIZE; ++j) {
@@ -1973,11 +2007,35 @@ static Move SearchRootMultiPV(Board *pos, int maxDepth, long optTime, int multiP
 }
 
 void SearchPosition(Board *pos, int depth, int wtime, int btime, int winc, int binc, int movestogo, int movetime) {
-    if (ActivePersonalityId != PERS_STANDARD && LastRootSide != -1 && pos->side != LastRootSide) {
-        ClearTT();
+    int curMyPhase = ComputeSideMinorRookPhase(pos, pos->side);
+    int curEnemyPhase = ComputeSideMinorRookPhase(pos, pos->side ^ 1);
+    int curMyQueen = __builtin_popcountll(pos->pieces[pos->side == WHITE ? Q : q]);
+    int curEnemyQueen = __builtin_popcountll(pos->pieces[pos->side == WHITE ? q : Q]);
+
+    if (ActivePersonalityId != PERS_STANDARD && LastRootSide != -1) {
+        int anchorChanged = (pos->side != LastRootSide);
+        if (ActivePersonality->keepPieces != 0 &&
+            (curMyPhase != LastRootMyPhase || curEnemyPhase != LastRootEnemyPhase)) {
+            anchorChanged = 1;
+        }
+        if (ActivePersonality->keepQueens != 0 &&
+            (curMyQueen != LastRootMyQueen || curEnemyQueen != LastRootEnemyQueen)) {
+            anchorChanged = 1;
+        }
+        if (anchorChanged) {
+            ClearTT();
+        }
     }
     RootSide = pos->side;
     LastRootSide = pos->side;
+    RootMyPhase = curMyPhase;
+    RootEnemyPhase = curEnemyPhase;
+    RootMyQueen = curMyQueen;
+    RootEnemyQueen = curEnemyQueen;
+    LastRootMyPhase = curMyPhase;
+    LastRootEnemyPhase = curEnemyPhase;
+    LastRootMyQueen = curMyQueen;
+    LastRootEnemyQueen = curEnemyQueen;
 
     TTAge++;
     StopSearch = 0;
@@ -2295,6 +2353,10 @@ void RunDataGen(int numGames, int maxPlies, int searchDepth, const char *outFile
     int savedPersonalityId = ActivePersonalityId;
     const Personality *savedPersonality = ActivePersonality;
     int savedRootSide = RootSide;
+    int savedRootMyPhase = RootMyPhase;
+    int savedRootEnemyPhase = RootEnemyPhase;
+    int savedRootMyQueen = RootMyQueen;
+    int savedRootEnemyQueen = RootEnemyQueen;
     ActivePersonalityId = PERS_STANDARD;
     ActivePersonality = &Personalities[PERS_STANDARD];
 
@@ -2438,6 +2500,10 @@ void RunDataGen(int numGames, int maxPlies, int searchDepth, const char *outFile
     ActivePersonalityId = savedPersonalityId;
     ActivePersonality = savedPersonality;
     RootSide = savedRootSide;
+    RootMyPhase = savedRootMyPhase;
+    RootEnemyPhase = savedRootEnemyPhase;
+    RootMyQueen = savedRootMyQueen;
+    RootEnemyQueen = savedRootEnemyQueen;
     if (ActivePersonalityId != PERS_STANDARD) {
         ClearTT();
     }

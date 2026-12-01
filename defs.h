@@ -120,7 +120,8 @@ typedef struct {
     const char *name;
     int materialWeight;   // 100 = neutral (NNUE decomposition)
     int positionalWeight; // 100 = neutral
-    int keepPieces;       // per phase unit (+ keeps pieces, - trades down)
+    int keepPieces;       // per minor/rook phase unit (+ anchors to myPhase, - anchors to enemyPhase)
+    int keepQueens;       // per Queen (+ keeps own Q, - trades off enemy Q)
     int myKingAttack;     // bonus per attack unit on enemy king ring
     int myKingSafety;     // penalty per enemy attack unit on own king ring / shield gap
     int bishopPair;       // extra cp for bishop pair
