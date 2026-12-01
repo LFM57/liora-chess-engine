@@ -126,8 +126,13 @@ typedef struct {
     int pawnStorm;        // own pawns advancing on enemy king's 3 files
     int oppCastle;        // bonus/penalty for opposite-side castling
     int kingSafety;       // own king safety (enemy attackers + castled shield + open files)
+    int ownMobility;      // cp per safe own N/B/R attack square
+    int oppMobility;      // cp penalty per safe enemy N/B/R attack square
+    int outpost;          // cp per pawn-supported knight outpost
+    int rookActivity;     // scale for open/semi-open file & 7th-rank rooks
+    int space;            // cp per safe central space square behind own pawns
     int bishopPair;       // extra cp for bishop pair
-    int pawnStruct;       // symmetric penalty for doubled/isolated pawns
+    int pawnStruct;       // symmetric penalty for doubled/isolated + bonus for connected pawns
     int passedPawn;       // extra endgame passed pawn & king-center scaling (%)
     int contempt;         // cp draw avoidance (+ avoids draws, - seeks draws)
     int styleClamp;       // C1 soft-clamp ceiling for tactical/positional delta

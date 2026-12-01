@@ -17,13 +17,13 @@ static int ActivePieceJitter[5] = { 0, 0, 0, 0, 0 };
 static int HasActivePieceJitter = 0;
 
 static const Personality Personalities[PERS_COUNT] = {
-    // name         matB keepP keepQ kAtk trop strm oppC kSaf bPair pStr pass contempt clamp
-    { "Standard",     0,    0,    0,   0,   0,   0,   0,   0,    0,   0,   0,    0,     0 },
-    { "Aggressive", -10,   +6,  +35,  14,   4,   9, +18,   0,  +10,   0,   0,  +30,   175 },
-    { "Defensive",   +6,   -5,  -35,   0,   0,   0, -15,  16,    0, +18,   0,  -25,   160 },
-    { "Positional",  -8,    0,    0,   0,   0,   0,   0,   5,  +32, +22, +20,  +10,   165 },
-    { "Endgame",     +4,   -9,  -50,   0,   0,   0,   0,   4,  +24, +14, +75,  +25,   175 },
-    { "Savage",     -22,   +8,  +45,  24,   7,  15, +35,  -4,   +8,   0,   0,  +50,   260 },
+    // name         matB keepP keepQ kAtk trop strm oppC kSaf oMob eMob outp rook spc  bPr pStr pass cnt  clamp
+    { "Standard",     0,    0,    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,  0,   0,   0,   0,   0,    0 },
+    { "Aggressive", -10,   +6,  +35,  14,   4,   9, +18,   0,  +3,  -1,  +8,  +8,  0, +10,   0,   0, +30,  175 },
+    { "Defensive",   +6,   -5,  -35,   0,   0,   0, -15,  16,  +1,  -4,   0,   0,  0,   0, +18,   0, -25,  160 },
+    { "Positional",  -8,    0,    0,   0,   0,   0,   0,   5,  +3,  -4, +30, +16, +4, +32, +22, +20, +10,  165 },
+    { "Endgame",     +4,   -9,  -50,   0,   0,   0,   0,   4,  +1,  -1,  +8, +10,  0, +24, +14, +75, +25,  175 },
+    { "Savage",     -22,   +8,  +45,  24,   7,  15, +35,  -4,  +4,   0,   0,  +8,  0,  +8,   0,   0, +50,  260 },
 };
 
 int ActivePersonalityId = PERS_STANDARD;
@@ -584,6 +584,116 @@ static int ComputeAttackDrive(const Board *pos, const Personality *pers, int pha
     return score;
 }
 
+static inline U64 ComputePawnAttacksBB(U64 pawns, int side) {
+    if (side == WHITE) {
+        return ((pawns & ~FileMask[0]) << 7) | ((pawns & ~FileMask[7]) << 9);
+    }
+    return ((pawns & ~FileMask[0]) >> 9) | ((pawns & ~FileMask[7]) >> 7);
+}
+
+// Centered safe N/B/R mobility (excludes own pieces and enemy pawn attacks)
+static int ComputeSafeMobility(const Board *pos, int side, U64 occ) {
+    int base = (side == WHITE) ? P : p;
+    U64 ownPieces = 0;
+    for (int i = 0; i < 6; ++i) ownPieces |= pos->pieces[base + i];
+    U64 enPawns = pos->pieces[side == WHITE ? p : P];
+    U64 safeMask = ~(ownPieces | ComputePawnAttacksBB(enPawns, side ^ 1));
+
+    int mob = 0;
+    U64 bb = pos->pieces[base + N];
+    while (bb) {
+        int sq = __builtin_ctzll(bb);
+        bb &= bb - 1;
+        mob += __builtin_popcountll(KnightAttacks[sq] & safeMask) - 4;
+    }
+    bb = pos->pieces[base + B];
+    while (bb) {
+        int sq = __builtin_ctzll(bb);
+        bb &= bb - 1;
+        mob += __builtin_popcountll(GetBishopAttacks(sq, occ) & safeMask) - 5;
+    }
+    bb = pos->pieces[base + R];
+    while (bb) {
+        int sq = __builtin_ctzll(bb);
+        bb &= bb - 1;
+        mob += __builtin_popcountll(GetRookAttacks(sq, occ) & safeMask) - 5;
+    }
+    return mob;
+}
+
+// Knight Outposts (ranks 4..6, files b..g, pawn-supported, immune to enemy pawns)
+static int CountOutposts(const Board *pos, int side) {
+    U64 knights = pos->pieces[side == WHITE ? N : n];
+    U64 myPawns = pos->pieces[side == WHITE ? P : p];
+    U64 enPawns = pos->pieces[side == WHITE ? p : P];
+    U64 outpostRanks = (side == WHITE)
+        ? (RankMask[3] | RankMask[4] | RankMask[5])
+        : (RankMask[4] | RankMask[3] | RankMask[2]);
+    knights &= outpostRanks & ~(FileMask[0] | FileMask[7]);
+
+    int count = 0;
+    while (knights) {
+        int sq = __builtin_ctzll(knights);
+        knights &= knights - 1;
+        // Must be defended by own pawn
+        if (!(PawnAttacks[side ^ 1][sq] & myPawns)) continue;
+        // Must not be attackable by any enemy pawn on adjacent files ahead
+        int f = sq % 8, r = sq / 8;
+        U64 adj = FileMask[f - 1] | FileMask[f + 1];
+        U64 ahead = (side == WHITE)
+            ? ((r < 7) ? (0xFFFFFFFFFFFFFFFFULL << (8 * (r + 1))) : 0ULL)
+            : ((r > 0) ? ((1ULL << (8 * r)) - 1ULL) : 0ULL);
+        if ((enPawns & adj & ahead) == 0) count++;
+    }
+    return count;
+}
+
+// Rook activity: open file (+18), semi-open (+9), 7th rank (+22), scaled by rookActivity / 16
+static int ComputeRookActivity(const Board *pos, int side) {
+    U64 rooks = pos->pieces[side == WHITE ? R : r];
+    U64 myPawns = pos->pieces[side == WHITE ? P : p];
+    U64 enPawns = pos->pieces[side == WHITE ? p : P];
+    int seventhRank = (side == WHITE) ? 6 : 1;
+    int enBackRank = (side == WHITE) ? 7 : 0;
+    int enKsq = (int)pos->king_sq[side ^ 1];
+    int enOnBack = (enKsq >= 0 && enKsq < 64 && (enKsq / 8) == enBackRank);
+    int enSeventhPawns = ((enPawns & RankMask[seventhRank]) != 0);
+
+    int score = 0;
+    while (rooks) {
+        int sq = __builtin_ctzll(rooks);
+        rooks &= rooks - 1;
+        int f = sq % 8;
+        int r = sq / 8;
+        if ((myPawns & FileMask[f]) == 0) {
+            if ((enPawns & FileMask[f]) == 0) score += 18;
+            else score += 9;
+        }
+        if (r == seventhRank && (enOnBack || enSeventhPawns)) {
+            score += 22;
+        }
+    }
+    return score;
+}
+
+// Central Space: safe squares on ranks 2..4 behind own central c..f pawns
+static int ComputeCentralSpace(const Board *pos, int side) {
+    U64 centralFiles = FileMask[2] | FileMask[3] | FileMask[4] | FileMask[5];
+    U64 myPawns = pos->pieces[side == WHITE ? P : p];
+    U64 enPawns = pos->pieces[side == WHITE ? p : P];
+    U64 enPawnAtt = ComputePawnAttacksBB(enPawns, side ^ 1);
+    U64 behind;
+    U64 spaceMask;
+    if (side == WHITE) {
+        behind = (myPawns >> 8) | (myPawns >> 16) | (myPawns >> 24);
+        spaceMask = centralFiles & (RankMask[1] | RankMask[2] | RankMask[3]);
+    } else {
+        behind = (myPawns << 8) | (myPawns << 16) | (myPawns << 24);
+        spaceMask = centralFiles & (RankMask[4] | RankMask[5] | RankMask[6]);
+    }
+    return __builtin_popcountll(behind & spaceMask & ~myPawns & ~enPawnAtt);
+}
+
 static inline int SoftClamp(int x, int limit) {
     if (limit <= 0) return 0;
     int ax = (x < 0) ? -x : x;
@@ -623,11 +733,14 @@ static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
         }
     }
 
+    U64 occ = 0;
+    if (pers->kingAttack != 0 || pers->kingSafety != 0 ||
+        pers->ownMobility != 0 || pers->oppMobility != 0) {
+        for (int i = 0; i < 12; ++i) occ |= pos->pieces[i];
+    }
+
     // 2. Asymmetric Quadratic King Attack vs. King Safety
     if (pers->kingAttack != 0 || pers->kingSafety != 0) {
-        U64 occ = 0;
-        for (int i = 0; i < 12; ++i) occ |= pos->pieces[i];
-
         int enemySide = RootSide ^ 1;
         int enemyQuad = 0, enemyOpen = 0, enemyShield = 0;
         int ownQuad = 0, ownOpen = 0, ownShield = 0;
@@ -656,6 +769,31 @@ static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
     // 2b. Directional Attack Drive (Opposite-side castling, Pawn storm, King tropism)
     if (pers->oppCastle != 0 || pers->pawnStorm > 0 || pers->kingTropism > 0) {
         rootBonus += ComputeAttackDrive(pos, pers, phase);
+    }
+
+    // 2c. Safe Mobility Squeeze (own piece activity & opponent restriction)
+    if (pers->ownMobility != 0) {
+        rootBonus += pers->ownMobility * ComputeSafeMobility(pos, RootSide, occ);
+    }
+    if (pers->oppMobility != 0) {
+        rootBonus += pers->oppMobility * ComputeSafeMobility(pos, RootSide ^ 1, occ);
+    }
+
+    // 2d. Knight Outposts (symmetric)
+    if (pers->outpost != 0) {
+        whiteBonus += (CountOutposts(pos, WHITE) - CountOutposts(pos, BLACK)) * pers->outpost;
+    }
+
+    // 2e. Rook Activity: open/semi-open files & 7th rank (symmetric)
+    if (pers->rookActivity != 0) {
+        int rookDiff = ComputeRookActivity(pos, WHITE) - ComputeRookActivity(pos, BLACK);
+        whiteBonus += (rookDiff * pers->rookActivity) / 16;
+    }
+
+    // 2f. Central Space (symmetric, phase-scaled)
+    if (pers->space != 0 && phase > 4) {
+        int spaceDiff = ComputeCentralSpace(pos, WHITE) - ComputeCentralSpace(pos, BLACK);
+        whiteBonus += (spaceDiff * pers->space * phase) / 24;
     }
 
     // 3. Bishop pair (symmetric)
@@ -690,6 +828,17 @@ static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
             }
         }
         whiteBonus += (bWeak - wWeak) * pers->pawnStruct;
+
+        // Connected / protected pawn chains (symmetric)
+        U64 wPhalanx = ((wp & ~FileMask[0]) >> 1) | ((wp & ~FileMask[7]) << 1);
+        U64 wDefended = ComputePawnAttacksBB(wp, WHITE);
+        int wConn = __builtin_popcountll(wp & (wPhalanx | wDefended));
+
+        U64 bPhalanx = ((bp & ~FileMask[0]) >> 1) | ((bp & ~FileMask[7]) << 1);
+        U64 bDefended = ComputePawnAttacksBB(bp, BLACK);
+        int bConn = __builtin_popcountll(bp & (bPhalanx | bDefended));
+
+        whiteBonus += (wConn - bConn) * (pers->pawnStruct / 2);
     }
 
     // 5. Endgame passed pawns & king centralization (symmetric, scaled by (24 - phase) / 24)
