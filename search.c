@@ -17,13 +17,13 @@ static int ActivePieceJitter[5] = { 0, 0, 0, 0, 0 };
 static int HasActivePieceJitter = 0;
 
 static const Personality Personalities[PERS_COUNT] = {
-    // name         matB keepP keepQ kAtk kSaf bPair pStr pass adv  contempt clamp
-    { "Standard",     0,    0,    0,   0,   0,    0,   0,   0,  0,    0,     0 },
-    { "Aggressive", -10,   +6,  +35, +10,   0,   +5,   0,   0, +5,  +30,   175 },
-    { "Defensive",   +6,   -5,  -35,  -4, +16,    0, +10,   0, -4,  -25,   160 },
-    { "Positional",  -8,    0,    0,   0,  +4,  +18, +10, +12,  0,  +10,   165 },
-    { "Endgame",     +4,   -9,  -50,  -5,  +4,  +15,  +8, +35,  0,  +25,   175 },
-    { "Savage",     -22,   +8,  +45, +18,  -6,    0,  -5,   0, +9,  +50,   260 },
+    // name         matB keepP keepQ kAtk kSaf bPair pStr pass contempt clamp
+    { "Standard",     0,    0,    0,   0,   0,    0,   0,   0,    0,     0 },
+    { "Aggressive", -10,   +6,  +35,  14,   0,  +10,   0,   0,  +30,   175 },
+    { "Defensive",   +6,   -5,  -35,   0,  16,    0, +18,   0,  -25,   160 },
+    { "Positional",  -8,    0,    0,   0,   5,  +32, +22, +20,  +10,   165 },
+    { "Endgame",     +4,   -9,  -50,   0,   4,  +24, +14, +75,  +25,   175 },
+    { "Savage",     -22,   +8,  +45,  24,  -4,   +8,   0,   0,  +50,   260 },
 };
 
 int ActivePersonalityId = PERS_STANDARD;
@@ -444,84 +444,87 @@ static int ComputeMaterial(const Board *pos) {
     return (pos->side == WHITE) ? matWhite : -matWhite;
 }
 
-static void ComputeKingDanger(const Board *pos, int targetSide, U64 occ, int phase,
-                              int *outPieceAttacks, int *outShieldGaps) {
+// Nonlinear King Attack + Open Files on King + Castled-Only Shield Bonus
+static void ComputeKingFeatures(const Board *pos, int targetSide, U64 occ, int phase,
+                                int *outQuadUnits, int *outOpenFiles, int *outCastledShield) {
     int ksq = (int)pos->king_sq[targetSide];
     if (ksq < 0 || ksq >= 64) {
-        *outPieceAttacks = 0;
-        *outShieldGaps = 0;
+        *outQuadUnits = 0;
+        *outOpenFiles = 0;
+        *outCastledShield = 0;
         return;
     }
 
-    U64 kingRing = KingAttacks[ksq];
+    int kf = ksq % 8;
+    int kr = ksq / 8;
+
+    // Extended king zone: king ring + one rank forward toward the attacker
+    U64 ring = KingAttacks[ksq];
+    U64 zone = ring | ((targetSide == WHITE) ? (ring << 8) : (ring >> 8));
+
     int attSide = targetSide ^ 1;
     int attBase = (attSide == WHITE) ? P : p;
     int units = 0;
+    int attackers = 0;
 
-    // Enemy pawns attacking target king ring (weight 2 each)
-    U64 attPawns;
-    if (attSide == WHITE) {
-        attPawns = (((kingRing & ~FileMask[0]) >> 9) | ((kingRing & ~FileMask[7]) >> 7)) & pos->pieces[P];
-    } else {
-        attPawns = (((kingRing & ~FileMask[0]) << 7) | ((kingRing & ~FileMask[7]) << 9)) & pos->pieces[p];
-    }
-    units += 2 * __builtin_popcountll(attPawns);
-
-    // Enemy knights (weight 2 each)
     U64 bb = pos->pieces[attBase + N];
     while (bb) {
         int sq = __builtin_ctzll(bb);
         bb &= bb - 1;
-        if (KnightAttacks[sq] & kingRing) units += 2;
+        if (KnightAttacks[sq] & zone) { units += 2; attackers++; }
     }
 
-    // Enemy bishops (weight 2 each)
     bb = pos->pieces[attBase + B];
     while (bb) {
         int sq = __builtin_ctzll(bb);
         bb &= bb - 1;
-        if (GetBishopAttacks(sq, occ) & kingRing) units += 2;
+        if (GetBishopAttacks(sq, occ) & zone) { units += 2; attackers++; }
     }
 
-    // Enemy rooks (weight 3 each)
     bb = pos->pieces[attBase + R];
     while (bb) {
         int sq = __builtin_ctzll(bb);
         bb &= bb - 1;
-        if (GetRookAttacks(sq, occ) & kingRing) units += 3;
+        if (GetRookAttacks(sq, occ) & zone) { units += 3; attackers++; }
     }
 
-    // Enemy queens (weight 5 each)
     bb = pos->pieces[attBase + Q];
     while (bb) {
         int sq = __builtin_ctzll(bb);
         bb &= bb - 1;
-        if (GetQueenAttacks(sq, occ) & kingRing) units += 5;
+        if (GetQueenAttacks(sq, occ) & zone) { units += 5; attackers++; }
     }
 
-    if (units > 20) units = 20;
-    *outPieceAttacks = units;
+    if (units > 22) units = 22;
+    // Quadratic scaling when >= 2 pieces coordinate on the king zone
+    *outQuadUnits = (attackers >= 2) ? ((units * units) / 12) : (units / 2);
 
-    // Pawn shield gaps on the 3 files [k_f - 1 .. k_f + 1] in front of king, scaled by phase / 24
-    int kf = ksq % 8;
-    int kr = ksq / 8;
+    // Open & semi-open files aimed at king + castled pawn-shield score
+    U64 ownPawns = pos->pieces[targetSide == WHITE ? P : p];
+    U64 enemyPawns = pos->pieces[attSide == WHITE ? P : p];
+    int openF = 0;
+    int shield = 0;
+    int isCastled = ((targetSide == WHITE && kr <= 1) || (targetSide == BLACK && kr >= 6)) &&
+                    (kf <= 2 || kf >= 5);
     int dir = (targetSide == WHITE) ? 1 : -1;
     int r1 = kr + dir;
     int r2 = kr + 2 * dir;
-    U64 ownPawns = pos->pieces[targetSide == WHITE ? P : p];
-    int rawGaps = 0;
 
-    for (int file = kf - 1; file <= kf + 1; ++file) {
-        if (file < 0 || file > 7) continue;
-        if (r1 >= 0 && r1 <= 7 && (ownPawns & SetMask[r1 * 8 + file])) {
-            // Intact shield pawn on immediate front rank
-        } else if (r2 >= 0 && r2 <= 7 && (ownPawns & SetMask[r2 * 8 + file])) {
-            rawGaps += 1;
-        } else {
-            rawGaps += 2;
+    for (int f = kf - 1; f <= kf + 1; ++f) {
+        if (f < 0 || f > 7) continue;
+        int noOwn = ((ownPawns & FileMask[f]) == 0);
+        int noEnemy = ((enemyPawns & FileMask[f]) == 0);
+        if (noOwn && noEnemy) openF += 2;
+        else if (noOwn) openF += 1;
+
+        // Reward intact shield only when actually castled on a wing (no penalty for 1.e4 d4)
+        if (isCastled) {
+            if (r1 >= 0 && r1 <= 7 && (ownPawns & SetMask[r1 * 8 + f])) shield += 2;
+            else if (r2 >= 0 && r2 <= 7 && (ownPawns & SetMask[r2 * 8 + f])) shield += 1;
         }
     }
-    *outShieldGaps = (rawGaps * phase) / 24;
+    *outOpenFiles = (openF * phase) / 24;
+    *outCastledShield = (shield * phase) / 24;
 }
 
 static inline int SoftClamp(int x, int limit) {
@@ -563,28 +566,33 @@ static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
         }
     }
 
-    // 2. Asymmetric King Attack vs. King Safety
-    if (pers->myKingAttack != 0 || pers->myKingSafety != 0) {
+    // 2. Asymmetric Quadratic King Attack vs. King Safety
+    if (pers->kingAttack != 0 || pers->kingSafety != 0) {
         U64 occ = 0;
         for (int i = 0; i < 12; ++i) occ |= pos->pieces[i];
 
-        int pieceAttackUnits[2] = { 0, 0 };
-        int shieldGapUnits[2] = { 0, 0 };
         int enemySide = RootSide ^ 1;
+        int enemyQuad = 0, enemyOpen = 0, enemyShield = 0;
+        int ownQuad = 0, ownOpen = 0, ownShield = 0;
 
-        if (pers->myKingAttack != 0) {
-            ComputeKingDanger(pos, enemySide, occ, phase,
-                              &pieceAttackUnits[enemySide], &shieldGapUnits[enemySide]);
-            int enemyUnits = pieceAttackUnits[enemySide] + shieldGapUnits[enemySide];
-            rootBonus += pers->myKingAttack * enemyUnits;
+        if (pers->kingAttack != 0 || pers->kingSafety > 0) {
+            ComputeKingFeatures(pos, enemySide, occ, phase,
+                                &enemyQuad, &enemyOpen, &enemyShield);
+        }
+        if (pers->kingSafety != 0) {
+            ComputeKingFeatures(pos, RootSide, occ, phase,
+                                &ownQuad, &ownOpen, &ownShield);
         }
 
-        if (pers->myKingSafety != 0) {
-            ComputeKingDanger(pos, RootSide, occ, phase,
-                              &pieceAttackUnits[RootSide], &shieldGapUnits[RootSide]);
-            int safetyPieceWeight = (pers->myKingSafety > 0) ? pers->myKingSafety : 0;
-            rootBonus -= safetyPieceWeight * pieceAttackUnits[RootSide];
-            rootBonus -= pers->myKingSafety * shieldGapUnits[RootSide];
+        if (pers->kingAttack != 0) {
+            rootBonus += pers->kingAttack * (enemyQuad + enemyOpen);
+        }
+        if (pers->kingSafety > 0) {
+            rootBonus -= pers->kingSafety * (ownQuad + ownOpen);
+            rootBonus += (pers->kingSafety * (ownShield - enemyShield)) / 2;
+        } else if (pers->kingSafety < 0) {
+            // Reduced sensitivity to enemy attackers without rewarding own shield damage
+            rootBonus -= pers->kingSafety * ownQuad;
         }
     }
 
@@ -667,17 +675,6 @@ static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
         egRawWhite += (bCenterDist - wCenterDist) * 4;
 
         whiteBonus += (egRawWhite * pers->passedPawn * (24 - phase)) / 2400;
-    }
-
-    // 6. Piece advancement in enemy territory (asymmetric for RootSide)
-    if (pers->advancePiece != 0) {
-        U64 enemyHalf = (RootSide == WHITE)
-            ? (RankMask[4] | RankMask[5] | RankMask[6] | RankMask[7])
-            : (RankMask[0] | RankMask[1] | RankMask[2] | RankMask[3]);
-        int base = (RootSide == WHITE) ? P : p;
-        U64 myNonKing = pos->pieces[base] | pos->pieces[base + 1] |
-                        pos->pieces[base + 2] | pos->pieces[base + 3] | pos->pieces[base + 4];
-        rootBonus += pers->advancePiece * __builtin_popcountll(myNonKing & enemyHalf);
     }
 
     int rootSign = (pos->side == RootSide) ? 1 : -1;

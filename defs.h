@@ -121,12 +121,11 @@ typedef struct {
     int matBias;          // % material bias (phase-scaled; - = sac willing, + = solid)
     int keepPieces;       // per minor/rook phase unit (+ anchors to myPhase, - anchors to enemyPhase)
     int keepQueens;       // per Queen (+ keeps own Q, - trades off enemy Q)
-    int myKingAttack;     // bonus per attack unit on enemy king ring
-    int myKingSafety;     // penalty per enemy attack unit on own king ring / shield gap
+    int kingAttack;       // quadratic enemy king-ring attack multiplier
+    int kingSafety;       // own king safety (enemy attackers + castled shield + open files)
     int bishopPair;       // extra cp for bishop pair
-    int pawnStruct;       // extra penalty for own weak pawns (doubled/isolated)
+    int pawnStruct;       // symmetric penalty for doubled/isolated pawns
     int passedPawn;       // extra endgame passed pawn & king-center scaling (%)
-    int advancePiece;     // cp per non-king piece in enemy territory
     int contempt;         // cp draw avoidance (+ avoids draws, - seeks draws)
     int styleClamp;       // C1 soft-clamp ceiling for tactical/positional delta
 } Personality;
