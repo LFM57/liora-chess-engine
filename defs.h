@@ -118,8 +118,7 @@ typedef enum {
 
 typedef struct {
     const char *name;
-    int materialWeight;   // 100 = neutral (NNUE decomposition)
-    int positionalWeight; // 100 = neutral
+    int matBias;          // % material bias (phase-scaled; - = sac willing, + = solid)
     int keepPieces;       // per minor/rook phase unit (+ anchors to myPhase, - anchors to enemyPhase)
     int keepQueens;       // per Queen (+ keeps own Q, - trades off enemy Q)
     int myKingAttack;     // bonus per attack unit on enemy king ring

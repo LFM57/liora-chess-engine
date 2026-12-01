@@ -17,13 +17,13 @@ static int ActivePieceJitter[5] = { 0, 0, 0, 0, 0 };
 static int HasActivePieceJitter = 0;
 
 static const Personality Personalities[PERS_COUNT] = {
-    // name          mat  pos keepP keepQ kAtk kSaf bPair pStr pass adv  contempt clamp
-    { "Standard",    100, 100,   0,    0,   0,   0,    0,   0,   0,  0,    0,     0 },
-    { "Aggressive",   96, 108,  +6,  +35, +10,   0,   +5,   0,   0, +5,  +30,   175 },
-    { "Defensive",   115,  88,  -5,  -35,  -4, +16,    0, +10,   0, -4,  -25,   160 },
-    { "Positional",   96, 112,   0,    0,   0,  +4,  +18, +10, +12,  0,  +10,   165 },
-    { "Endgame",     105, 110,  -9,  -50,  -5,  +4,  +15,  +8, +35,  0,  +25,   175 },
-    { "Savage",       86, 116,  +8,  +45, +18,  -6,    0,  -5,   0, +9,  +50,   260 },
+    // name         matB keepP keepQ kAtk kSaf bPair pStr pass adv  contempt clamp
+    { "Standard",     0,    0,    0,   0,   0,    0,   0,   0,  0,    0,     0 },
+    { "Aggressive", -10,   +6,  +35, +10,   0,   +5,   0,   0, +5,  +30,   175 },
+    { "Defensive",   +6,   -5,  -35,  -4, +16,    0, +10,   0, -4,  -25,   160 },
+    { "Positional",  -8,    0,    0,   0,  +4,  +18, +10, +12,  0,  +10,   165 },
+    { "Endgame",     +4,   -9,  -50,  -5,  +4,  +15,  +8, +35,  0,  +25,   175 },
+    { "Savage",     -22,   +8,  +45, +18,  -6,    0,  -5,   0, +9,  +50,   260 },
 };
 
 int ActivePersonalityId = PERS_STANDARD;
@@ -692,9 +692,14 @@ static int ApplyPersonalityEval(const Board *pos, int rawEval) {
         return rawEval;
     }
     const Personality *pers = ActivePersonality;
-    int mat = ComputeMaterial(pos);
-    int positional = rawEval - mat;
-    int eval = (mat * pers->materialWeight + positional * pers->positionalWeight) / 100;
+    int phase = (pos->phase > 24) ? 24 : pos->phase;
+    if (phase < 0) phase = 0;
+
+    int eval = rawEval;
+    if (pers->matBias != 0 && phase > 0) {
+        int mat = ComputeMaterial(pos);
+        eval += (mat * pers->matBias * phase) / 2400;
+    }
     eval += EvaluatePersonalityDelta(pos, pers);
     return eval;
 }
