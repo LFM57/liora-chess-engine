@@ -57,16 +57,16 @@ Add the `liora` / `liora.exe` binary as a UCI engine in your chess GUI and confi
 
 ## Personalities
 
-Liora's 3-layer hybrid personality system adjusts material-vs-positional balance, bitboard style features, and draw contempt on top of its NNUE. Every personality works both at full strength and combined with `UCI_LimitStrength` / `UCI_Elo` (for example, `UCI_Elo = 1500` + `Personality = Savage`).
+Liora's hybrid personality system layers phase-scaled material bias, root-anchored piece/queen trade preferences, $C^1$ soft-clamped bitboard style features, draw contempt, and an attacking search booster on top of its `1.0x`-scale NNUE. Every personality works both at full strength and combined with `UCI_LimitStrength` / `UCI_Elo` (for example, `UCI_Elo = 1500` + `Personality = Savage`).
 
 | Personality | Playstyle Summary |
 | :--- | :--- |
 | **`Standard`** | Default objective NNUE play with zero overhead and full playing strength. |
-| **`Aggressive`** | Keeps queens and pieces on the board, pushes pieces into enemy territory, builds strong attacks against the opposing king, avoids draws, and willingly plays sharp gambits. |
-| **`Defensive`** | Prioritizes material and king shelter, keeps its pawn shield intact, trades down early to neutralize threats, and gladly accepts solid draws. |
-| **`Positional`** | Emphasizes long-term positional structure over raw material — prizes the bishop pair, clean pawn structure, and passed pawns, and is willing to invest material for lasting positional compensation. |
-| **`Endgame`** | Actively liquidates pieces and queens to steer into technical endgames, where it strongly values passed pawns, king centralization, and clean structure. |
-| **`Savage`** | All-out tactical chaos: heavily prioritizes king-ring pressure, forward piece storms, and aggressive pawn pushes (even opening its own king shield), shuns draws, and frequently sacrifices material for the initiative. |
+| **`Aggressive`** | Keeps queens and pieces on the board, drives pieces toward the opposing king (tropism), launches enemy-wing pawn storms and quadratic multi-piece king attacks, avoids draws, and willingly plays sharp gambits. |
+| **`Defensive`** | Prioritizes castled king shelter, connected pawn chains, and prophylaxis (restricting opponent piece mobility), trades off opponent queens and attackers early, avoids opposite-side castling, and gladly accepts solid draws. |
+| **`Positional`** | Plays for long-term structure and squeeze: plants knights on outposts, dominates open/semi-open files and the 7th rank, claims central space and the bishop pair, damages opponent pawn structure, and invests material for lasting positional compensation. |
+| **`Endgame`** | Actively liquidates queens and pieces while preserving pawns to avoid sterile pawnless draws, and strongly values passed pawns (protected passers, rooks behind passers) and active king centralization/proximity. |
+| **`Savage`** | All-out tactical chaos: heavily rewards opposite-side castling, intense enemy-wing pawn storms, king tropism, and coordinated king-zone attacks with a high soft-clamp budget and strong middlegame sacrifice willingness. |
 
 ---
 
@@ -95,7 +95,7 @@ Liora's 3-layer hybrid personality system adjusts material-vs-positional balance
 
 ### Evaluation
 - **NNUE (Efficiently Updatable Neural Network)**: `(768 -> 256)x2 -> 1` SCReLU architecture (12 piece types including both kings) with lazy, fused AVX2 incremental accumulator updates.
-- **3-Layer Hybrid Personality Layer**: Zero-cost bypass for `Standard`; NNUE material/positional decomposition, clamped bitboard style modifiers, and phase-scaled repetition contempt for non-standard presets.
+- **Hybrid Personality Layer**: Zero-cost bypass for `Standard`; `1.0x`-scale NNUE with phase-scaled material bias, root-anchored split-phase/queen trade preferences, $C^1$ soft-clamped bitboard style features (quadratic king attacks, tropism, enemy-wing pawn storms, opposite-side castling, castled shield safety, safe mobility squeeze, knight outposts, rook activity, central space, connected pawn chains, and endgame passed-pawn/rook/king activity), phase-scaled repetition contempt, and attacking search pruning/LMR boosts.
 - **Handcrafted Evaluation (HCE)**: Automatic fallback when no NNUE net is loaded (tapered MG/EG PSQT, bishop pair, pawn structure, open files, mobility, and king safety).
 
 ### Data Generation & Training
