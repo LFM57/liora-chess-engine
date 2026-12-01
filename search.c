@@ -34,10 +34,12 @@ static int RootMyPhase = 0;
 static int RootEnemyPhase = 0;
 static int RootMyQueen = 0;
 static int RootEnemyQueen = 0;
+static int RootMyPawns = 0;
 static int LastRootMyPhase = -1;
 static int LastRootEnemyPhase = -1;
 static int LastRootMyQueen = -1;
 static int LastRootEnemyQueen = -1;
+static int LastRootMyPawns = -1;
 
 static int ComputeSideMinorRookPhase(const Board *pos, int side) {
     int base = (side == WHITE) ? P : p;
@@ -732,6 +734,15 @@ static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
             tradeRootBonus += pers->keepQueens * (enemyQueen - RootEnemyQueen);
         }
     }
+    // Keep pawns while trading pieces for Endgame (avoids sterile drawn pawnless endings)
+    if (pers->passedPawn >= 50 && pers->keepPieces < 0) {
+        int matSide = ComputeMaterial(pos);
+        int rootMat = (pos->side == RootSide) ? matSide : -matSide;
+        if (rootMat >= -50) {
+            int myPawns = __builtin_popcountll(pos->pieces[RootSide == WHITE ? P : p]);
+            tradeRootBonus += (myPawns - RootMyPawns) * 6;
+        }
+    }
 
     U64 occ = 0;
     if (pers->kingAttack != 0 || pers->kingSafety != 0 ||
@@ -841,11 +852,14 @@ static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
         whiteBonus += (wConn - bConn) * (pers->pawnStruct / 2);
     }
 
-    // 5. Endgame passed pawns & king centralization (symmetric, scaled by (24 - phase) / 24)
+    // 5. Endgame passed pawns, protected passers, rook behind passer, king proximity & centralization
     if (pers->passedPawn != 0 && phase < 24) {
-        static const int passRankBonus[8] = { 0, 10, 20, 40, 70, 110, 160, 0 };
+        static const int passRankBonus[8] = { 0, 15, 30, 55, 95, 150, 220, 0 };
         U64 wp = pos->pieces[P];
         U64 bp = pos->pieces[p];
+        int wksq = (int)pos->king_sq[WHITE];
+        int bksq = (int)pos->king_sq[BLACK];
+        int kingsValid = (wksq >= 0 && wksq < 64 && bksq >= 0 && bksq < 64);
         int egRawWhite = 0;
 
         U64 bb = wp;
@@ -859,7 +873,27 @@ static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
             if (file < 7) mask |= FileMask[file + 1];
             U64 ahead = (rank < 7) ? (0xFFFFFFFFFFFFFFFFULL << (8 * (rank + 1))) : 0ULL;
             if ((mask & ahead & bp) == 0) {
-                egRawWhite += passRankBonus[rank];
+                int bonus = passRankBonus[rank];
+                // Protected passer (+25%)
+                if (PawnAttacks[BLACK][sq] & wp) {
+                    bonus += bonus / 4;
+                }
+                // Rook behind passed pawn
+                if (rank > 0) {
+                    U64 behindFile = FileMask[file] & ((1ULL << (8 * rank)) - 1ULL);
+                    if (behindFile & pos->pieces[R]) {
+                        bonus += 35;
+                    }
+                }
+                // King proximity to advance square
+                if (kingsValid && rank >= 3 && rank < 7) {
+                    int targetSq = sq + 8;
+                    int tf = targetSq % 8, tr = targetSq / 8;
+                    int wDist = abs((wksq % 8) - tf) + abs((wksq / 8) - tr);
+                    int bDist = abs((bksq % 8) - tf) + abs((bksq / 8) - tr);
+                    bonus += (bDist - wDist) * (rank - 2) * 4;
+                }
+                egRawWhite += bonus;
             }
         }
 
@@ -874,16 +908,37 @@ static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
             if (file < 7) mask |= FileMask[file + 1];
             U64 ahead = (rank > 0) ? ((1ULL << (8 * rank)) - 1ULL) : 0ULL;
             if ((mask & ahead & wp) == 0) {
-                egRawWhite -= passRankBonus[7 - rank];
+                int relRank = 7 - rank;
+                int bonus = passRankBonus[relRank];
+                // Protected passer (+25%)
+                if (PawnAttacks[WHITE][sq] & bp) {
+                    bonus += bonus / 4;
+                }
+                // Rook behind passed pawn
+                if (rank < 7) {
+                    U64 behindFile = FileMask[file] & (0xFFFFFFFFFFFFFFFFULL << (8 * (rank + 1)));
+                    if (behindFile & pos->pieces[r]) {
+                        bonus += 35;
+                    }
+                }
+                // King proximity to advance square
+                if (kingsValid && relRank >= 3 && rank > 0) {
+                    int targetSq = sq - 8;
+                    int tf = targetSq % 8, tr = targetSq / 8;
+                    int bDist = abs((bksq % 8) - tf) + abs((bksq / 8) - tr);
+                    int wDist = abs((wksq % 8) - tf) + abs((wksq / 8) - tr);
+                    bonus += (wDist - bDist) * (relRank - 2) * 4;
+                }
+                egRawWhite -= bonus;
             }
         }
 
         // King centralization in endgame
-        int wksq = (int)pos->king_sq[WHITE];
-        int bksq = (int)pos->king_sq[BLACK];
-        int wCenterDist = abs(2 * (wksq % 8) - 7) + abs(2 * (wksq / 8) - 7);
-        int bCenterDist = abs(2 * (bksq % 8) - 7) + abs(2 * (bksq / 8) - 7);
-        egRawWhite += (bCenterDist - wCenterDist) * 4;
+        if (kingsValid) {
+            int wCenterDist = abs(2 * (wksq % 8) - 7) + abs(2 * (wksq / 8) - 7);
+            int bCenterDist = abs(2 * (bksq % 8) - 7) + abs(2 * (bksq / 8) - 7);
+            egRawWhite += (bCenterDist - wCenterDist) * 5;
+        }
 
         whiteBonus += (egRawWhite * pers->passedPawn * (24 - phase)) / 2400;
     }
@@ -955,6 +1010,7 @@ void ClearTT() {
     LastRootEnemyPhase = -1;
     LastRootMyQueen = -1;
     LastRootEnemyQueen = -1;
+    LastRootMyPawns = -1;
     if (!TranspositionTable.clusters) return;
     for(int i = 0; i < TranspositionTable.numClusters; ++i) {
         for(int j = 0; j < TT_CLUSTER_SIZE; ++j) {
@@ -2233,6 +2289,7 @@ void SearchPosition(Board *pos, int depth, int wtime, int btime, int winc, int b
     int curEnemyPhase = ComputeSideMinorRookPhase(pos, pos->side ^ 1);
     int curMyQueen = __builtin_popcountll(pos->pieces[pos->side == WHITE ? Q : q]);
     int curEnemyQueen = __builtin_popcountll(pos->pieces[pos->side == WHITE ? q : Q]);
+    int curMyPawns = __builtin_popcountll(pos->pieces[pos->side == WHITE ? P : p]);
 
     if (ActivePersonalityId != PERS_STANDARD && LastRootSide != -1) {
         int anchorChanged = (pos->side != LastRootSide);
@@ -2242,6 +2299,10 @@ void SearchPosition(Board *pos, int depth, int wtime, int btime, int winc, int b
         }
         if (ActivePersonality->keepQueens != 0 &&
             (curMyQueen != LastRootMyQueen || curEnemyQueen != LastRootEnemyQueen)) {
+            anchorChanged = 1;
+        }
+        if (ActivePersonality->passedPawn >= 50 && ActivePersonality->keepPieces < 0 &&
+            curMyPawns != LastRootMyPawns) {
             anchorChanged = 1;
         }
         if (anchorChanged) {
@@ -2254,10 +2315,12 @@ void SearchPosition(Board *pos, int depth, int wtime, int btime, int winc, int b
     RootEnemyPhase = curEnemyPhase;
     RootMyQueen = curMyQueen;
     RootEnemyQueen = curEnemyQueen;
+    RootMyPawns = curMyPawns;
     LastRootMyPhase = curMyPhase;
     LastRootEnemyPhase = curEnemyPhase;
     LastRootMyQueen = curMyQueen;
     LastRootEnemyQueen = curEnemyQueen;
+    LastRootMyPawns = curMyPawns;
 
     TTAge++;
     StopSearch = 0;
@@ -2579,6 +2642,7 @@ void RunDataGen(int numGames, int maxPlies, int searchDepth, const char *outFile
     int savedRootEnemyPhase = RootEnemyPhase;
     int savedRootMyQueen = RootMyQueen;
     int savedRootEnemyQueen = RootEnemyQueen;
+    int savedRootMyPawns = RootMyPawns;
     ActivePersonalityId = PERS_STANDARD;
     ActivePersonality = &Personalities[PERS_STANDARD];
 
@@ -2726,6 +2790,7 @@ void RunDataGen(int numGames, int maxPlies, int searchDepth, const char *outFile
     RootEnemyPhase = savedRootEnemyPhase;
     RootMyQueen = savedRootMyQueen;
     RootEnemyQueen = savedRootEnemyQueen;
+    RootMyPawns = savedRootMyPawns;
     if (ActivePersonalityId != PERS_STANDARD) {
         ClearTT();
     }

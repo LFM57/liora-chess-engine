@@ -133,7 +133,7 @@ typedef struct {
     int space;            // cp per safe central space square behind own pawns
     int bishopPair;       // extra cp for bishop pair
     int pawnStruct;       // symmetric penalty for doubled/isolated + bonus for connected pawns
-    int passedPawn;       // extra endgame passed pawn & king-center scaling (%)
+    int passedPawn;       // endgame passed pawn, rook-behind-passer & king-activity scale (%)
     int contempt;         // cp draw avoidance (+ avoids draws, - seeks draws)
     int styleClamp;       // C1 soft-clamp ceiling for tactical/positional delta
 } Personality;
