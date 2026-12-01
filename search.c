@@ -17,13 +17,13 @@ static int ActivePieceJitter[5] = { 0, 0, 0, 0, 0 };
 static int HasActivePieceJitter = 0;
 
 static const Personality Personalities[PERS_COUNT] = {
-    // name          mat  pos keepP keepQ kAtk kSaf bPair pStr pass adv  contempt
-    { "Standard",    100, 100,   0,    0,   0,   0,    0,   0,   0,  0,    0 },
-    { "Aggressive",   96, 108,  +6,  +35, +10,   0,   +5,   0,   0, +5,  +30 },
-    { "Defensive",   115,  88,  -5,  -35,  -4, +16,    0, +10,   0, -4,  -25 },
-    { "Positional",   96, 112,   0,    0,   0,  +4,  +18, +10, +12,  0,  +10 },
-    { "Endgame",     105, 110,  -9,  -50,  -5,  +4,  +15,  +8, +35,  0,  +25 },
-    { "Savage",       86, 116,  +8,  +45, +18,  -6,    0,  -5,   0, +9,  +50 },
+    // name          mat  pos keepP keepQ kAtk kSaf bPair pStr pass adv  contempt clamp
+    { "Standard",    100, 100,   0,    0,   0,   0,    0,   0,   0,  0,    0,     0 },
+    { "Aggressive",   96, 108,  +6,  +35, +10,   0,   +5,   0,   0, +5,  +30,   175 },
+    { "Defensive",   115,  88,  -5,  -35,  -4, +16,    0, +10,   0, -4,  -25,   160 },
+    { "Positional",   96, 112,   0,    0,   0,  +4,  +18, +10, +12,  0,  +10,   165 },
+    { "Endgame",     105, 110,  -9,  -50,  -5,  +4,  +15,  +8, +35,  0,  +25,   175 },
+    { "Savage",       86, 116,  +8,  +45, +18,  -6,    0,  -5,   0, +9,  +50,   260 },
 };
 
 int ActivePersonalityId = PERS_STANDARD;
@@ -524,10 +524,22 @@ static void ComputeKingDanger(const Board *pos, int targetSide, U64 occ, int pha
     *outShieldGaps = (rawGaps * phase) / 24;
 }
 
+static inline int SoftClamp(int x, int limit) {
+    if (limit <= 0) return 0;
+    int ax = (x < 0) ? -x : x;
+    int knee = limit / 2;
+    if (ax <= knee) return x;
+    int excess = ax - knee;
+    int rem = limit - knee;
+    int mag = knee + (int)(((int64_t)rem * excess) / (rem + excess));
+    return (x < 0) ? -mag : mag;
+}
+
 static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
     int phase = (pos->phase > 24) ? 24 : pos->phase;
     if (phase < 0) phase = 0;
 
+    int tradeRootBonus = 0;
     int rootBonus = 0;
     int whiteBonus = 0;
 
@@ -535,19 +547,19 @@ static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
     if (pers->keepPieces != 0) {
         if (pers->keepPieces > 0) {
             int myPhase = ComputeSideMinorRookPhase(pos, RootSide);
-            rootBonus += pers->keepPieces * (myPhase - RootMyPhase);
+            tradeRootBonus += pers->keepPieces * (myPhase - RootMyPhase);
         } else {
             int enemyPhase = ComputeSideMinorRookPhase(pos, RootSide ^ 1);
-            rootBonus += pers->keepPieces * (enemyPhase - RootEnemyPhase);
+            tradeRootBonus += pers->keepPieces * (enemyPhase - RootEnemyPhase);
         }
     }
     if (pers->keepQueens != 0) {
         if (pers->keepQueens > 0) {
             int myQueen = __builtin_popcountll(pos->pieces[RootSide == WHITE ? Q : q]);
-            rootBonus += pers->keepQueens * (myQueen - RootMyQueen);
+            tradeRootBonus += pers->keepQueens * (myQueen - RootMyQueen);
         } else {
             int enemyQueen = __builtin_popcountll(pos->pieces[RootSide == WHITE ? q : Q]);
-            rootBonus += pers->keepQueens * (enemyQueen - RootEnemyQueen);
+            tradeRootBonus += pers->keepQueens * (enemyQueen - RootEnemyQueen);
         }
     }
 
@@ -670,12 +682,9 @@ static int EvaluatePersonalityDelta(const Board *pos, const Personality *pers) {
 
     int rootSign = (pos->side == RootSide) ? 1 : -1;
     int sideSign = (pos->side == WHITE) ? 1 : -1;
-    int delta = rootSign * rootBonus + sideSign * whiteBonus;
-
-    int clampLimit = (ActivePersonalityId == PERS_SAVAGE) ? 140 : 85;
-    if (delta > clampLimit) delta = clampLimit;
-    if (delta < -clampLimit) delta = -clampLimit;
-    return delta;
+    int tradeDelta = SoftClamp(rootSign * tradeRootBonus, 90);
+    int styleDelta = SoftClamp(rootSign * rootBonus + sideSign * whiteBonus, pers->styleClamp);
+    return tradeDelta + styleDelta;
 }
 
 static int ApplyPersonalityEval(const Board *pos, int rawEval) {
