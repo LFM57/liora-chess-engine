@@ -1651,8 +1651,23 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
         
         // Détecter si le coup joué donne échec
         int givesCheck = SqAttacked(pos->king_sq[pos->side], (pos->side ^ 1), pos);
-        
-        if (!givesCheck && (lmpPrune || futilityPrune || seePrune)) {
+
+        // Search-level booster for attacking personalities (king-zone & enemy-flank pawn pushes)
+        int isKingAttackMove = 0;
+        if (ActivePersonality->kingAttack > 0 && (pos->side ^ 1) == RootSide) {
+            int eksq = (int)pos->king_sq[pos->side];
+            if (eksq >= 0 && eksq < 64) {
+                int ekf = eksq % 8;
+                int toF = move.to % 8;
+                int movedPiece = pos->board[move.to];
+                if ((KingAttacks[eksq] & SetMask[move.to]) ||
+                    ((movedPiece == P || movedPiece == p) && abs(toF - ekf) <= 1)) {
+                    isKingAttackMove = 1;
+                }
+            }
+        }
+
+        if (!givesCheck && !(isKingAttackMove && futilityPrune) && (lmpPrune || futilityPrune || seePrune)) {
             movesPruned = 1;
             TakeMove(pos, move);
             continue;
@@ -1683,6 +1698,10 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
                 if (ttMoveIsTactical) reduction++;
 
                 if (isKiller) {
+                    reduction--;
+                }
+
+                if (isKingAttackMove) {
                     reduction--;
                 }
 
