@@ -1450,7 +1450,7 @@ int Quiescence(Board *pos, int alpha, int beta, int qply) {
     return bestScore;
 }
 
-int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv) {
+int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutNode, Move* pv) {
     // Init PV
     pv[0].from = NO_SQ; // Null move terminator
     
@@ -1512,7 +1512,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
     }
 
     // Internal Iterative Reduction (IIR)
-    if (isPvNode && bestMoveTT.from == NO_SQ && depth >= 5) {
+    if ((isPvNode || cutNode) && bestMoveTT.from == NO_SQ && depth >= 4) {
         depth--;
     }
 
@@ -1588,7 +1588,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
         // NMP Adaptatif : La réduction de profondeur est proportionnelle à la profondeur actuelle
         // Plus on cherche profond, plus on coupe fort l'arbre (Minimum 3)
         int R = 3 + depth / 6; 
-        int val = -Negamax(pos, depth - 1 - R, -beta, -beta + 1, 0, nullPv);
+        int val = -Negamax(pos, depth - 1 - R, -beta, -beta + 1, 0, !cutNode, nullPv);
         
         // Undo null
         pos->side ^= 1;
@@ -1730,7 +1730,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
         int score;
         if(movesSearched == 1) {
             // Full window search for first move
-            score = -Negamax(pos, depth - 1, -beta, -alpha, 1, childPv);
+            score = -Negamax(pos, depth - 1, -beta, -alpha, 1, isPvNode ? 0 : !cutNode, childPv);
         } else {
             // Late Move Reduction (LMR) + Principal Variation Search (PVS)
             int reduction = 0;
@@ -1740,6 +1740,8 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
                 reduction = LmrTable[d][m];
 
                 if (isPvNode) reduction--;
+
+                if (cutNode) reduction += 2;
 
                 if (!improving) reduction++;
 
@@ -1763,18 +1765,18 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
             }
             
             // Step 1: Zero-Window search with reduction
-            score = -Negamax(pos, depth - 1 - reduction, -alpha - 1, -alpha, 1, childPv);
+            score = -Negamax(pos, depth - 1 - reduction, -alpha - 1, -alpha, 1, 1, childPv);
             
             // Step 2: Re-search without reduction if reduced search beat alpha
             if(score > alpha && reduction > 0) {
                 childPv[0].from = NO_SQ;
-                score = -Negamax(pos, depth - 1, -alpha - 1, -alpha, 1, childPv);
+                score = -Negamax(pos, depth - 1, -alpha - 1, -alpha, 1, !cutNode, childPv);
             }
             
             // Step 3: Full window search if move beat alpha and did not already fail high
             if(score > alpha && score < beta) {
                 childPv[0].from = NO_SQ;
-                score = -Negamax(pos, depth - 1, -beta, -alpha, 1, childPv);
+                score = -Negamax(pos, depth - 1, -beta, -alpha, 1, 0, childPv);
             }
         }
         
@@ -2053,12 +2055,12 @@ static Move SearchRootWindowed(Board *pos, int maxDepth, long optTime, const Str
             childPv[0].from = NO_SQ;
             int score;
             if (bestIdx == -1) {
-                score = -Negamax(pos, d - 1, -beta, -alpha, 1, childPv);
+                score = -Negamax(pos, d - 1, -beta, -alpha, 1, 0, childPv);
             } else {
-                score = -Negamax(pos, d - 1, -alpha - 1, -alpha, 1, childPv);
+                score = -Negamax(pos, d - 1, -alpha - 1, -alpha, 1, 1, childPv);
                 if (!StopSearch && score > alpha && score < beta) {
                     childPv[0].from = NO_SQ;
-                    score = -Negamax(pos, d - 1, -beta, -alpha, 1, childPv);
+                    score = -Negamax(pos, d - 1, -beta, -alpha, 1, 0, childPv);
                 }
             }
 
@@ -2107,10 +2109,10 @@ static Move SearchRootWindowed(Board *pos, int maxDepth, long optTime, const Str
 
                 Move childPv[MAX_DEPTH];
                 childPv[0].from = NO_SQ;
-                int score = -Negamax(pos, d - 1, -(bestScore + 1), -(floorScore - 1), 1, childPv);
+                int score = -Negamax(pos, d - 1, -(bestScore + 1), -(floorScore - 1), 1, 0, childPv);
                 if (!StopSearch && score >= bestScore + 1) {
                     childPv[0].from = NO_SQ;
-                    score = -Negamax(pos, d - 1, -INF, -(floorScore - 1), 1, childPv);
+                    score = -Negamax(pos, d - 1, -INF, -(floorScore - 1), 1, 0, childPv);
                 }
 
                 TakeMove(pos, legalMoves[m]);
@@ -2200,12 +2202,12 @@ static int SearchBestRemainingRootMove(Board *pos, int depth, const Move *legalM
         childPv[0].from = NO_SQ;
         int score;
         if (bestIdx == -1) {
-            score = -Negamax(pos, depth - 1, -beta, -alpha, 1, childPv);
+            score = -Negamax(pos, depth - 1, -beta, -alpha, 1, 0, childPv);
         } else {
-            score = -Negamax(pos, depth - 1, -alpha - 1, -alpha, 1, childPv);
+            score = -Negamax(pos, depth - 1, -alpha - 1, -alpha, 1, 1, childPv);
             if (!StopSearch && score > alpha && score < beta) {
                 childPv[0].from = NO_SQ;
-                score = -Negamax(pos, depth - 1, -beta, -alpha, 1, childPv);
+                score = -Negamax(pos, depth - 1, -beta, -alpha, 1, 0, childPv);
             }
         }
 
@@ -2257,7 +2259,7 @@ static Move SearchRootMultiPV(Board *pos, int maxDepth, long optTime, int multiP
         if (MakeMove(pos, legalMoves[0])) {
             Move childPv[MAX_DEPTH];
             childPv[0].from = NO_SQ;
-            int score = -Negamax(pos, 0, -INF, INF, 1, childPv);
+            int score = -Negamax(pos, 0, -INF, INF, 1, 0, childPv);
             TakeMove(pos, legalMoves[0]);
             if (!StopSearch) {
                 long t = GetTimeMs() - StartTime;
@@ -2521,7 +2523,7 @@ void SearchPosition(Board *pos, int depth, int wtime, int btime, int winc, int b
 
         while (1) {
             pvLine[0].from = NO_SQ;
-            score = Negamax(pos, d, alpha, beta, 0, pvLine);
+            score = Negamax(pos, d, alpha, beta, 0, 0, pvLine);
             if (StopSearch) break;
 
             if (score <= alpha) {
@@ -2773,7 +2775,7 @@ void RunDataGen(int numGames, int maxPlies, int searchDepth, const char *outFile
                 pvLine[0].from = NO_SQ;
                 StopSearch = 0;
                 gPos.ply = 0;
-                score = Negamax(&gPos, d, -INF, INF, 1, pvLine);
+                score = Negamax(&gPos, d, -INF, INF, 1, 0, pvLine);
                 if (pvLine[0].from != NO_SQ) {
                     bestMove = pvLine[0];
                 }
