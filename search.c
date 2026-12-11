@@ -247,9 +247,43 @@ void InitLMR() {
     }
 }
 
+static inline int IsInsufficientMaterial(const Board *pos) {
+    if (pos->pieces[P] | pos->pieces[p] | pos->pieces[R] | pos->pieces[r] | pos->pieces[Q] | pos->pieces[q]) {
+        return 0;
+    }
+    U64 minors = pos->pieces[N] | pos->pieces[n] | pos->pieces[B] | pos->pieces[b];
+    int minorCount = __builtin_popcountll(minors);
+    if (minorCount <= 1) {
+        return 1; // K vs K, KN vs K, KB vs K
+    }
+    if (minorCount == 2 && (pos->pieces[N] | pos->pieces[n]) == 0 &&
+        pos->pieces[B] && pos->pieces[b]) {
+        // KB vs KB on same square color
+        const U64 lightSquares = 0x55AA55AA55AA55AAULL;
+        int wLight = (pos->pieces[B] & lightSquares) != 0;
+        int bLight = (pos->pieces[b] & lightSquares) != 0;
+        if (wLight == bLight) return 1;
+    }
+    return 0;
+}
+
+static inline int ApplyFiftyMoveDamping(int eval, int fiftyMove) {
+    int fifty = fiftyMove;
+    if (fifty > 100) fifty = 100;
+    else if (fifty < 0) fifty = 0;
+    return (eval * (200 - fifty)) / 200;
+}
+
 static int EvaluateRaw(const Board *pos) {
+    if (IsInsufficientMaterial(pos)) {
+        return 0;
+    }
+
     if (NNUE_Loaded) {
-        return EvaluateNNUE(pos);
+        int eval = EvaluateNNUE(pos);
+        int phase = (pos->phase > 24) ? 24 : (pos->phase < 0 ? 0 : pos->phase);
+        eval = (eval * (700 + phase * 14)) / 1024;
+        return ApplyFiftyMoveDamping(eval, pos->fiftyMove);
     }
 
     int mg = pos->eval_mg;
@@ -433,7 +467,8 @@ static int EvaluateRaw(const Board *pos) {
     // Tempo Bonus : Petit avantage (10 centipions) au trait
     score += (pos->side == WHITE) ? 10 : -10;
 
-    return (pos->side == WHITE) ? score : -score;
+    int eval = (pos->side == WHITE) ? score : -score;
+    return ApplyFiftyMoveDamping(eval, pos->fiftyMove);
 }
 
 static int ComputeMaterial(const Board *pos) {
@@ -1457,7 +1492,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     if(StopSearch) return 0;
     Nodes++;
     
-    if (pos->ply > 0 && IsRepetition(pos)) {
+    if (pos->ply > 0 && (IsRepetition(pos) || IsInsufficientMaterial(pos))) {
         return DrawScore(pos);
     }
 
@@ -2833,8 +2868,8 @@ void RunDataGen(int numGames, int maxPlies, int searchDepth, const char *outFile
                 break;
             }
 
-            // Fifty-move rule or 3-fold repetition
-            if (IsRepetition(&gPos) || gPos.fiftyMove >= 100) {
+            // Fifty-move rule, insufficient material, or 3-fold repetition
+            if (IsRepetition(&gPos) || IsInsufficientMaterial(&gPos) || gPos.fiftyMove >= 100) {
                 gameResult = 0.5f;
                 break;
             }
