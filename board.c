@@ -900,8 +900,10 @@ int MakeMove(Board *pos, Move move) {
     pos->historyCastle[pos->hisPly] = pos->castlePerm;
     pos->historyFifty[pos->hisPly] = pos->fiftyMove;
     pos->historyEnPas[pos->hisPly] = pos->enPas;
-    pos->historyEvalMG[pos->hisPly] = pos->eval_mg;
-    pos->historyEvalEG[pos->hisPly] = pos->eval_eg;
+    if (!NNUE_Loaded) {
+        pos->historyEvalMG[pos->hisPly] = pos->eval_mg;
+        pos->historyEvalEG[pos->hisPly] = pos->eval_eg;
+    }
     pos->historyPhase[pos->hisPly] = pos->phase;
     
     pos->ply++;
@@ -912,44 +914,67 @@ int MakeMove(Board *pos, Move move) {
     pos->posKey ^= CastleKeys[pos->castlePerm];
     
     // --- INCREMENTAL EVAL & HASH UPDATE ---
-    pos->eval_mg -= GetPieceValMG(pType, from);
-    pos->eval_eg -= GetPieceValEG(pType, from);
     pos->posKey ^= PieceKeys[pType][from];
     
     if(move.capture != EMPTY) {
         int capSq = to;
         if(move.move_type == 1) capSq = (side == WHITE) ? to - 8 : to + 8;
-        pos->eval_mg -= GetPieceValMG(move.capture, capSq);
-        pos->eval_eg -= GetPieceValEG(move.capture, capSq);
         pos->phase -= PhaseWeights[move.capture % 6];
         pos->posKey ^= PieceKeys[move.capture][capSq];
     }
     
     if(move.promoted != EMPTY) {
-        pos->eval_mg += GetPieceValMG(move.promoted, to);
-        pos->eval_eg += GetPieceValEG(move.promoted, to);
         pos->phase += PhaseWeights[move.promoted % 6];
         pos->phase -= PhaseWeights[P]; 
         pos->posKey ^= PieceKeys[move.promoted][to];
     } else {
-        pos->eval_mg += GetPieceValMG(pType, to);
-        pos->eval_eg += GetPieceValEG(pType, to);
         pos->posKey ^= PieceKeys[pType][to];
     }
     
     if(move.move_type == 2) {
         if(to == G1) { 
-            pos->eval_mg -= GetPieceValMG(R, H1); pos->eval_eg -= GetPieceValEG(R, H1); pos->eval_mg += GetPieceValMG(R, F1); pos->eval_eg += GetPieceValEG(R, F1); 
             pos->posKey ^= PieceKeys[R][H1] ^ PieceKeys[R][F1];
         } else if(to == C1) { 
-            pos->eval_mg -= GetPieceValMG(R, A1); pos->eval_eg -= GetPieceValEG(R, A1); pos->eval_mg += GetPieceValMG(R, D1); pos->eval_eg += GetPieceValEG(R, D1); 
             pos->posKey ^= PieceKeys[R][A1] ^ PieceKeys[R][D1];
         } else if(to == G8) { 
-            pos->eval_mg -= GetPieceValMG(r, H8); pos->eval_eg -= GetPieceValEG(r, H8); pos->eval_mg += GetPieceValMG(r, F8); pos->eval_eg += GetPieceValEG(r, F8); 
             pos->posKey ^= PieceKeys[r][H8] ^ PieceKeys[r][F8];
         } else if(to == C8) { 
-            pos->eval_mg -= GetPieceValMG(r, A8); pos->eval_eg -= GetPieceValEG(r, A8); pos->eval_mg += GetPieceValMG(r, D8); pos->eval_eg += GetPieceValEG(r, D8); 
             pos->posKey ^= PieceKeys[r][A8] ^ PieceKeys[r][D8];
+        }
+    }
+
+    if (!NNUE_Loaded) {
+        pos->eval_mg -= GetPieceValMG(pType, from);
+        pos->eval_eg -= GetPieceValEG(pType, from);
+
+        if(move.capture != EMPTY) {
+            int capSq = (move.move_type == 1) ? ((side == WHITE) ? to - 8 : to + 8) : to;
+            pos->eval_mg -= GetPieceValMG(move.capture, capSq);
+            pos->eval_eg -= GetPieceValEG(move.capture, capSq);
+        }
+
+        if(move.promoted != EMPTY) {
+            pos->eval_mg += GetPieceValMG(move.promoted, to);
+            pos->eval_eg += GetPieceValEG(move.promoted, to);
+        } else {
+            pos->eval_mg += GetPieceValMG(pType, to);
+            pos->eval_eg += GetPieceValEG(pType, to);
+        }
+
+        if(move.move_type == 2) {
+            if(to == G1) {
+                pos->eval_mg += GetPieceValMG(R, F1) - GetPieceValMG(R, H1);
+                pos->eval_eg += GetPieceValEG(R, F1) - GetPieceValEG(R, H1);
+            } else if(to == C1) {
+                pos->eval_mg += GetPieceValMG(R, D1) - GetPieceValMG(R, A1);
+                pos->eval_eg += GetPieceValEG(R, D1) - GetPieceValEG(R, A1);
+            } else if(to == G8) {
+                pos->eval_mg += GetPieceValMG(r, F8) - GetPieceValMG(r, H8);
+                pos->eval_eg += GetPieceValEG(r, F8) - GetPieceValEG(r, H8);
+            } else if(to == C8) {
+                pos->eval_mg += GetPieceValMG(r, D8) - GetPieceValMG(r, A8);
+                pos->eval_eg += GetPieceValEG(r, D8) - GetPieceValEG(r, A8);
+            }
         }
     }
     // --- END INCREMENTAL EVAL ---
@@ -1127,8 +1152,10 @@ void TakeMove(Board *pos, Move move) {
     pos->enPas = pos->historyEnPas[pos->hisPly - 1];
     pos->posKey = pos->historyPosKey[pos->hisPly - 1];
     
-    pos->eval_mg = pos->historyEvalMG[pos->hisPly - 1];
-    pos->eval_eg = pos->historyEvalEG[pos->hisPly - 1];
+    if (!NNUE_Loaded) {
+        pos->eval_mg = pos->historyEvalMG[pos->hisPly - 1];
+        pos->eval_eg = pos->historyEvalEG[pos->hisPly - 1];
+    }
     pos->phase = pos->historyPhase[pos->hisPly - 1];
     
     pos->pawns[BOTH] = pos->pawns[WHITE] | pos->pawns[BLACK];

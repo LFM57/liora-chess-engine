@@ -1026,9 +1026,27 @@ void ClearTT() {
     }
 }
 
+static inline uint32_t TTIndex(U64 key) {
+#if defined(__SIZEOF_INT128__)
+    return (uint32_t)(((unsigned __int128)key * (uint64_t)TranspositionTable.numClusters) >> 64);
+#else
+    return (uint32_t)(key % (U64)TranspositionTable.numClusters);
+#endif
+}
+
+static inline void PrefetchTT(U64 key) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (TranspositionTable.clusters) {
+        __builtin_prefetch(&TranspositionTable.clusters[TTIndex(key)]);
+    }
+#else
+    (void)key;
+#endif
+}
+
 void StoreTT(U64 key, int depth, int score, int flag, Move move, int ply) {
     if (!TranspositionTable.clusters) return;
-    int index = key % TranspositionTable.numClusters;
+    uint32_t index = TTIndex(key);
     TTCluster *cluster = &TranspositionTable.clusters[index];
     
     if (score > MATE_SCORE - MAX_DEPTH) score += ply;
@@ -1104,7 +1122,7 @@ void StoreTT(U64 key, int depth, int score, int flag, Move move, int ply) {
 
 TTEntry* ProbeTT(U64 key) {
     if (!TranspositionTable.clusters) return NULL;
-    int index = key % TranspositionTable.numClusters;
+    uint32_t index = TTIndex(key);
     TTCluster *cluster = &TranspositionTable.clusters[index];
     for(int i = 0; i < TT_CLUSTER_SIZE; ++i) {
         if(cluster->entries[i].key == key) {
@@ -1398,6 +1416,7 @@ int Quiescence(Board *pos, int alpha, int beta, int qply) {
 
         Move move = moves[i];
         if(!MakeMove(pos, move)) continue;
+        PrefetchTT(pos->posKey);
         legalMoves++;
         int val = -Quiescence(pos, -beta, -alpha, qply + 1);
         TakeMove(pos, move);
@@ -1552,6 +1571,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
             pos->posKey ^= EnPasKeys[pos->enPas];
             pos->enPas = NO_SQ;
         }
+        PrefetchTT(pos->posKey);
         
         // Record lazy no-op delta for null move instead of eagerly copying accumulator
         if (NNUE_Loaded) {
@@ -1680,6 +1700,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
         }
 
         if(!MakeMove(pos, move)) continue;
+        PrefetchTT(pos->posKey);
         
         // Détecter si le coup joué donne échec
         int givesCheck = SqAttacked(pos->king_sq[pos->side], (pos->side ^ 1), pos);

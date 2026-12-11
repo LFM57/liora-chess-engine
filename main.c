@@ -157,6 +157,9 @@ void ParseOption(char *line) {
             if (UseNNUE != oldUseNNUE || NNUE_Loaded != oldLoaded) {
                 ClearTT();
             }
+            if (!NNUE_Loaded) {
+                InitEval(&pos);
+            }
             for (int i = 0; i <= pos.hisPly; ++i) {
                 pos.accumStack[i].computed[WHITE] = 0;
                 pos.accumStack[i].computed[BLACK] = 0;
@@ -176,6 +179,9 @@ void ParseOption(char *line) {
 
             if(UseNNUE) {
                 InitNNUE(EvalFile);
+            }
+            if (!NNUE_Loaded) {
+                InitEval(&pos);
             }
             ClearTT();
             for (int i = 0; i <= pos.hisPly; ++i) {
