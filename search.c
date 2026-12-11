@@ -1663,38 +1663,54 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
         int tempS = moveScores[i]; moveScores[i] = moveScores[maxI]; moveScores[maxI] = tempS;
         
         Move move = moves[i];
+        int isQuiet = (move.capture == EMPTY && move.promoted == EMPTY);
         int isKiller = (move.from == KillerMoves[pos->ply][0].from && move.to == KillerMoves[pos->ply][0].to) ||
                        (move.from == KillerMoves[pos->ply][1].from && move.to == KillerMoves[pos->ply][1].to);
 
+        // Search-level booster for attacking personalities (king-zone & enemy-flank pawn pushes)
+        int isKingAttackMove = 0;
+        if (ActivePersonality->kingAttack > 0 && pos->side == RootSide) {
+            int eksq = (int)pos->king_sq[pos->side ^ 1];
+            if (eksq >= 0 && eksq < 64) {
+                int ekf = eksq % 8;
+                int toF = move.to % 8;
+                int movedPiece = (move.promoted != EMPTY) ? move.promoted : pos->board[move.from];
+                if ((KingAttacks[eksq] & SetMask[move.to]) ||
+                    ((movedPiece == P || movedPiece == p) && abs(toF - ekf) <= 1)) {
+                    isKingAttackMove = 1;
+                }
+            }
+        }
+
         int canPrune = !isPvNode && !inCheck && movesSearched > 0 &&
                        bestScore > -MATE_SCORE + MAX_DEPTH && abs(alpha) < MATE_SCORE - MAX_DEPTH;
-        int lmpPrune = 0;
-        int futilityPrune = 0;
-        int seePrune = 0;
 
         if (canPrune) {
             // LMP
-            if (depth <= 3 && move.capture == EMPTY && move.promoted == EMPTY) {
+            if (depth <= 3 && isQuiet) {
                 int lmpThreshold = 3 + 2 * depth * depth;
                 if (movesSearched >= lmpThreshold) {
-                    lmpPrune = 1;
+                    movesPruned = 1;
+                    continue;
                 }
             }
 
             // Forward Futility Pruning (depth <= 3, reasonable margin, spare killers)
-            if (!lmpPrune && depth <= 3 && !isKiller && move.capture == EMPTY && move.promoted == EMPTY) {
+            if (depth <= 3 && !isKiller && !isKingAttackMove && isQuiet) {
                 int futilityMargin = 100 + 100 * depth;
                 if (static_eval + futilityMargin <= alpha) {
-                    futilityPrune = 1;
+                    movesPruned = 1;
+                    continue;
                 }
             }
 
             // SEE Pruning (quadratic for quiets, linear for captures, exclude promotions)
-            if (!lmpPrune && !futilityPrune && depth <= 5 && !isKiller && move.promoted == EMPTY) {
-                int seeThreshold = (move.capture == EMPTY)
+            if (depth <= 5 && !isKiller && move.promoted == EMPTY) {
+                int seeThreshold = isQuiet
                                  ? (-20 * depth * depth) : (-100 * depth);
                 if (!SEE(pos, move, seeThreshold)) {
-                    seePrune = 1;
+                    movesPruned = 1;
+                    continue;
                 }
             }
         }
@@ -1704,27 +1720,6 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
         
         // Détecter si le coup joué donne échec
         int givesCheck = SqAttacked(pos->king_sq[pos->side], (pos->side ^ 1), pos);
-
-        // Search-level booster for attacking personalities (king-zone & enemy-flank pawn pushes)
-        int isKingAttackMove = 0;
-        if (ActivePersonality->kingAttack > 0 && (pos->side ^ 1) == RootSide) {
-            int eksq = (int)pos->king_sq[pos->side];
-            if (eksq >= 0 && eksq < 64) {
-                int ekf = eksq % 8;
-                int toF = move.to % 8;
-                int movedPiece = pos->board[move.to];
-                if ((KingAttacks[eksq] & SetMask[move.to]) ||
-                    ((movedPiece == P || movedPiece == p) && abs(toF - ekf) <= 1)) {
-                    isKingAttackMove = 1;
-                }
-            }
-        }
-
-        if (!givesCheck && !(isKingAttackMove && futilityPrune) && (lmpPrune || futilityPrune || seePrune)) {
-            movesPruned = 1;
-            TakeMove(pos, move);
-            continue;
-        }
         
         movesSearched++;
         if (move.capture == EMPTY && move.promoted == EMPTY) {
