@@ -1084,10 +1084,11 @@ void StoreTT(U64 key, int depth, int score, int flag, Move move, int ply) {
     target->age = TTAge;
     
     int tt_score = score;
+    const int nonMateBound = 30000 - MAX_DEPTH - 1;
     if (score > MATE_SCORE - MAX_DEPTH) tt_score = 30000 + (score - MATE_SCORE);
     else if (score < -MATE_SCORE + MAX_DEPTH) tt_score = -30000 + (score - (-MATE_SCORE));
-    else if (score > 30000) tt_score = 30000;
-    else if (score < -30000) tt_score = -30000;
+    else if (score > nonMateBound) tt_score = nonMateBound;
+    else if (score < -nonMateBound) tt_score = -nonMateBound;
     target->score = (int16_t)tt_score;
     
     if (move.from != NO_SQ && !(flag == 1 && target->move_from != NO_SQ)) {
@@ -1269,14 +1270,39 @@ int SEE(const Board *pos, Move move, int threshold) {
     return (r[0] >= threshold);
 }
 
+static int HasLegalMove(Board *pos) {
+    Move moves[MAX_MOVES];
+    int count = 0;
+    GenerateMoves(pos, moves, &count);
+    for (int i = 0; i < count; ++i) {
+        if (MakeMove(pos, moves[i])) {
+            TakeMove(pos, moves[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int DrawScore(const Board *pos) {
+    if (ActivePersonalityId == PERS_STANDARD || ActivePersonality->contempt == 0) {
+        return 0;
+    }
+    int phase = (pos->phase > 24) ? 24 : pos->phase;
+    if (phase < 0) phase = 0;
+    int drawScore = (ActivePersonality->contempt * phase) / 24;
+    return (pos->side == RootSide) ? -drawScore : drawScore;
+}
+
 int Quiescence(Board *pos, int alpha, int beta, int qply) {
     Nodes++;
     CheckTime();
     if(StopSearch) return 0;
 
-    if (MaxQDepth > 0 && qply >= MaxQDepth) {
+    if (pos->ply >= MAX_DEPTH - 1 || pos->hisPly >= 1023 || (MaxQDepth > 0 && qply >= MaxQDepth)) {
         return Evaluate(pos);
     }
+
+    int isPvNode = (beta - alpha > 1);
     
     // TT Probe
     TTEntry* tte = ProbeTT(pos->posKey);
@@ -1293,9 +1319,11 @@ int Quiescence(Board *pos, int alpha, int beta, int qply) {
             tt_score += pos->ply;
         }
 
-        if (tte->flag == 0) return tt_score;
-        if (tte->flag == 1 && tt_score <= alpha) return tt_score;
-        if (tte->flag == 2 && tt_score >= beta) return tt_score;
+        if (!isPvNode) {
+            if (tte->flag == 0) return tt_score;
+            if (tte->flag == 1 && tt_score <= alpha) return tt_score;
+            if (tte->flag == 2 && tt_score >= beta) return tt_score;
+        }
 
         bestMoveTT.from = tte->move_from;
         bestMoveTT.to = tte->move_to;
@@ -1311,9 +1339,9 @@ int Quiescence(Board *pos, int alpha, int beta, int qply) {
         score = Evaluate(pos);
         if(score >= beta) {
             if (!(MaxQDepth > 0 && qply > 0)) {
-                StoreTT(pos->posKey, 0, beta, 2, bestMoveTT, pos->ply);
+                StoreTT(pos->posKey, 0, score, 2, bestMoveTT, pos->ply);
             }
-            return beta;
+            return score;
         }
         if(score > alpha) alpha = score;
     }
@@ -1397,11 +1425,10 @@ int Quiescence(Board *pos, int alpha, int beta, int qply) {
     if (bestScore >= beta) flag = 2; // Lower bound
     else if (bestScore > oldAlpha) flag = 0; // Exact
     
-    int ttScore = (flag == 1) ? alpha : bestScore;
     if (!(MaxQDepth > 0 && qply > 0)) {
-        StoreTT(pos->posKey, 0, ttScore, flag, bestMove, pos->ply);
+        StoreTT(pos->posKey, 0, bestScore, flag, bestMove, pos->ply);
     }
-    return (bestScore > alpha) ? bestScore : alpha;
+    return bestScore;
 }
 
 int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv) {
@@ -1411,20 +1438,25 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
     if(StopSearch) return 0;
     Nodes++;
     
-    if (pos->ply > 0 && (IsRepetition(pos) || pos->fiftyMove >= 100)) {
-        if (ActivePersonalityId == PERS_STANDARD || ActivePersonality->contempt == 0) {
-            return 0;
+    if (pos->ply > 0 && IsRepetition(pos)) {
+        return DrawScore(pos);
+    }
+
+    int inCheck = SqAttacked(pos->king_sq[pos->side], (pos->side^1), pos);
+    int isPvNode = (beta - alpha > 1);
+
+    if (pos->ply > 0 && pos->fiftyMove >= 100) {
+        if (inCheck && !HasLegalMove(pos)) {
+            return -MATE_SCORE + pos->ply;
         }
-        int phase = (pos->phase > 24) ? 24 : pos->phase;
-        if (phase < 0) phase = 0;
-        int drawScore = (ActivePersonality->contempt * phase) / 24;
-        return (pos->side == RootSide) ? -drawScore : drawScore;
+        return DrawScore(pos);
+    }
+
+    if (pos->ply >= MAX_DEPTH - 1 || pos->hisPly >= 1023) {
+        return Evaluate(pos);
     }
     
     // Check Extension (étendue à tous les nœuds pour ne pas rater les combinaisons)
-    int inCheck = SqAttacked(pos->king_sq[pos->side], (pos->side^1), pos);
-    int isPvNode = (beta - alpha > 1);
-    
     if(inCheck && pos->ply < MAX_DEPTH - 1) {
         depth++;
     }
@@ -1449,7 +1481,6 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
         }
 
         if(tte->depth >= depth) {
-            int isPvNode = (beta - alpha > 1);
             if(!isPvNode) {
                 if(tte->flag == 0) return score;
                 if(tte->flag == 1 && score <= alpha) return score;
@@ -1499,7 +1530,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
     if (!isPvNode && !inCheck && depth <= 5 && allow_null && abs(beta) < MATE_SCORE - MAX_DEPTH) {
         int margin = 120 * depth - (improving && depth > 1 ? 40 : 0);
         if (static_eval - margin >= beta) {
-            return beta;
+            return static_eval - margin;
         }
     }
 
@@ -1550,7 +1581,8 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, Move* pv
         
         if(StopSearch) return 0;
         if(val >= beta) {
-            return beta;
+            if (val >= MATE_SCORE - MAX_DEPTH) val = beta;
+            return val;
         }
     }
     
