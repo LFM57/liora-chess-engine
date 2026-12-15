@@ -1649,6 +1649,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
 
     int inCheck = SqAttacked(pos->king_sq[pos->side], (pos->side^1), pos);
     int isPvNode = (beta - alpha > 1);
+    int excluded = (ss->excludedMove.from != NO_SQ);
 
     if (pos->ply > 0 && pos->fiftyMove >= 100) {
         if (inCheck && !HasLegalMove(pos)) {
@@ -1662,7 +1663,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     }
     
     // Check Extension (étendue à tous les nœuds pour ne pas rater les combinaisons)
-    if(inCheck && pos->ply < MAX_DEPTH - 1) {
+    if(inCheck && !excluded && pos->ply < MAX_DEPTH - 1) {
         depth++;
     }
 
@@ -1670,16 +1671,18 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     
     CheckTime();
     
-    // TT Probe
-    TTEntry* tte = ProbeTT(pos->posKey);
+    // TT Probe (skipped during singular excluded-move searches)
+    TTEntry* tte = excluded ? NULL : ProbeTT(pos->posKey);
     Move bestMoveTT = {NO_SQ, NO_SQ, EMPTY, EMPTY, 0};
     int ttHit = 0;
     int ttScore = 0;
     int ttFlag = 0;
+    int ttDepth = 0;
     int ttEval = TT_EVAL_NONE;
     if(tte) {
         ttHit = 1;
         ttFlag = tte->flag;
+        ttDepth = tte->depth;
         ttEval = tte->eval;
         int score = tte->score;
         if (score > 30000 - MAX_DEPTH) {
@@ -1706,7 +1709,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     }
 
     // Internal Iterative Reduction (IIR)
-    if ((isPvNode || cutNode) && bestMoveTT.from == NO_SQ && depth >= 4) {
+    if (!excluded && (isPvNode || cutNode) && bestMoveTT.from == NO_SQ && depth >= 4) {
         depth--;
     }
 
@@ -1731,7 +1734,10 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     int rawEval = TT_EVAL_NONE;
     int static_eval = -INF;
     int eval = -INF;
-    if (!inCheck) {
+    if (excluded) {
+        static_eval = ss->staticEval;
+        eval = static_eval;
+    } else if (!inCheck) {
         rawEval = (ttHit && ttEval != TT_EVAL_NONE) ? ttEval : Evaluate(pos);
         static_eval = AdjustEvalWithCorrHist(pos, ss, rawEval);
         eval = static_eval;
@@ -1740,8 +1746,10 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
                 eval = ttScore;
             }
         }
+        ss->staticEval = static_eval;
+    } else {
+        ss->staticEval = -INF;
     }
-    ss->staticEval = static_eval;
 
     int improving = 0;
     if (!inCheck) {
@@ -1753,7 +1761,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     }
 
     // Reverse Futility Pruning (RFP)
-    if (!isPvNode && !inCheck && depth <= 5 && allow_null && abs(beta) < MATE_SCORE - MAX_DEPTH) {
+    if (!excluded && !isPvNode && !inCheck && depth <= 5 && allow_null && abs(beta) < MATE_SCORE - MAX_DEPTH) {
         int margin = 120 * depth - (improving && depth > 1 ? 40 : 0);
         if (eval - margin >= beta) {
             return eval - margin;
@@ -1761,7 +1769,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     }
 
     // Null Move Pruning (uniquement si l'évaluation statique bat déjà beta)
-    if(!isPvNode && allow_null && pos->ply > 0 && depth >= 3 && !inCheck && has_major_pieces && eval >= beta && abs(beta) < MATE_SCORE - MAX_DEPTH && pos->hisPly < 1023) {
+    if(!excluded && !isPvNode && allow_null && pos->ply > 0 && depth >= 3 && !inCheck && has_major_pieces && eval >= beta && abs(beta) < MATE_SCORE - MAX_DEPTH && pos->hisPly < 1023) {
         // Make Null
         int savedEnPas = pos->enPas;
         int savedFifty = pos->fiftyMove;
@@ -1881,6 +1889,11 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         int tempS = moveScores[i]; moveScores[i] = moveScores[maxI]; moveScores[maxI] = tempS;
         
         Move move = moves[i];
+        if (excluded && move.from == ss->excludedMove.from &&
+            move.to == ss->excludedMove.to && move.promoted == ss->excludedMove.promoted) {
+            continue;
+        }
+
         int isQuiet = (move.capture == EMPTY && move.promoted == EMPTY);
         int movedPiece = pos->board[move.from];
         int isKiller = (move.from == KillerMoves[pos->ply][0].from && move.to == KillerMoves[pos->ply][0].to) ||
@@ -1945,6 +1958,40 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
             }
         }
 
+        // Singular Extensions + Multi-Cut + Negative Extensions
+        int extension = 0;
+        if (!excluded && pos->ply > 0 && depth >= 7 &&
+            ttHit && ttDepth >= depth - 3 && ttFlag != 1 &&
+            abs(ttScore) < MATE_SCORE - MAX_DEPTH &&
+            move.from == bestMoveTT.from && move.to == bestMoveTT.to && move.promoted == bestMoveTT.promoted) {
+            // Confirm legality of TT move before running singular search
+            if (!MakeMove(pos, move)) continue;
+            TakeMove(pos, move);
+
+            int sBeta = ttScore - 2 * depth;
+            if (sBeta < -MATE_SCORE + MAX_DEPTH + 1) sBeta = -MATE_SCORE + MAX_DEPTH + 1;
+            int sDepth = (depth - 1) / 2;
+
+            ss->excludedMove = move;
+            Move singPv[MAX_DEPTH];
+            singPv[0].from = NO_SQ;
+            int sScore = Negamax(pos, sDepth, sBeta - 1, sBeta, 0, cutNode, ss, singPv);
+            ss->excludedMove.from = NO_SQ;
+
+            if (StopSearch) return 0;
+
+            if (sScore < sBeta) {
+                extension = 1;
+                if (!isPvNode && sScore < sBeta - 25 && ss->doubleExt <= 6) {
+                    extension = 2;
+                }
+            } else if (sBeta >= beta) {
+                return sBeta; // Multi-Cut
+            } else if (ttScore >= beta) {
+                extension = -1; // Negative extension
+            }
+        }
+
         if(!MakeMove(pos, move)) continue;
         PrefetchTT(pos->posKey);
         
@@ -1954,6 +2001,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         ss->movedPiece = movedPiece;
         ss->moveTo = move.to;
         ss->contHist = (movedPiece >= P && movedPiece <= k) ? ContHist[movedPiece][move.to] : NULL;
+        ss[1].doubleExt = ss->doubleExt + (extension == 2);
 
         movesSearched++;
         if (isQuiet) {
@@ -1966,11 +2014,14 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
             capCount++;
         }
         childPv[0].from = NO_SQ;
+
+        int newDepth = depth - 1 + extension;
+        if (newDepth >= MAX_DEPTH - 1) newDepth = MAX_DEPTH - 2;
         
         int score;
         if(movesSearched == 1) {
             // Full window search for first move
-            score = -Negamax(pos, depth - 1, -beta, -alpha, 1, isPvNode ? 0 : !cutNode, ss + 1, childPv);
+            score = -Negamax(pos, newDepth, -beta, -alpha, 1, isPvNode ? 0 : !cutNode, ss + 1, childPv);
         } else {
             // Late Move Reduction (LMR) + Principal Variation Search (PVS)
             int reduction = 0;
@@ -2002,22 +2053,22 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
                 reduction -= histReduction;
 
                 if (reduction < 0) reduction = 0;
-                if (reduction > depth - 2) reduction = depth - 2;
+                if (reduction > newDepth - 1) reduction = (newDepth > 1) ? (newDepth - 1) : 0;
             }
             
             // Step 1: Zero-Window search with reduction
-            score = -Negamax(pos, depth - 1 - reduction, -alpha - 1, -alpha, 1, 1, ss + 1, childPv);
+            score = -Negamax(pos, newDepth - reduction, -alpha - 1, -alpha, 1, 1, ss + 1, childPv);
             
             // Step 2: Re-search without reduction if reduced search beat alpha
             if(score > alpha && reduction > 0) {
                 childPv[0].from = NO_SQ;
-                score = -Negamax(pos, depth - 1, -alpha - 1, -alpha, 1, !cutNode, ss + 1, childPv);
+                score = -Negamax(pos, newDepth, -alpha - 1, -alpha, 1, !cutNode, ss + 1, childPv);
             }
             
             // Step 3: Full window search if move beat alpha and did not already fail high
             if(score > alpha && score < beta) {
                 childPv[0].from = NO_SQ;
-                score = -Negamax(pos, depth - 1, -beta, -alpha, 1, 0, ss + 1, childPv);
+                score = -Negamax(pos, newDepth, -beta, -alpha, 1, 0, ss + 1, childPv);
             }
         }
         
@@ -2080,19 +2131,22 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     }
     
     if(movesSearched == 0) {
+        if (excluded) return alpha;
         if(inCheck) return -MATE_SCORE + pos->ply;
         return 0; // Stalemate
     }
     
     int ttScoreOut = (flag == 1 && movesPruned && bestScore < alpha) ? alpha : bestScore;
-    int bestIsQuietOrNone = (bestMove.from == NO_SQ) || (bestMove.capture == EMPTY && bestMove.promoted == EMPTY);
-    if (!inCheck && bestIsQuietOrNone && abs(ttScoreOut) < MATE_SCORE - MAX_DEPTH &&
-        (flag == 0 ||
-         (flag == 2 && ttScoreOut > static_eval) ||
-         (flag == 1 && ttScoreOut < static_eval))) {
-        UpdateCorrHist(pos, ss, depth, ttScoreOut - static_eval);
+    if (!excluded) {
+        int bestIsQuietOrNone = (bestMove.from == NO_SQ) || (bestMove.capture == EMPTY && bestMove.promoted == EMPTY);
+        if (!inCheck && bestIsQuietOrNone && abs(ttScoreOut) < MATE_SCORE - MAX_DEPTH &&
+            (flag == 0 ||
+             (flag == 2 && ttScoreOut > static_eval) ||
+             (flag == 1 && ttScoreOut < static_eval))) {
+            UpdateCorrHist(pos, ss, depth, ttScoreOut - static_eval);
+        }
+        StoreTT(pos->posKey, depth, ttScoreOut, rawEval, flag, bestMove, pos->ply);
     }
-    StoreTT(pos->posKey, depth, ttScoreOut, rawEval, flag, bestMove, pos->ply);
     return ttScoreOut;
 }
 
