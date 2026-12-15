@@ -30,6 +30,7 @@ typedef struct {
 
 static SearchStack SearchStackBuf[MAX_DEPTH + 10];
 static int NmpMinPly = 0;
+static uint64_t RootMoveNodes[64][64];
 
 static void ResetSearchStack(void) {
     NmpMinPly = 0;
@@ -2046,6 +2047,8 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
 
         int newDepth = depth - 1 + extension;
         if (newDepth >= MAX_DEPTH - 1) newDepth = MAX_DEPTH - 2;
+
+        uint64_t nodesBeforeMove = (pos->ply == 0) ? Nodes : 0;
         
         int score;
         if(movesSearched == 1) {
@@ -2122,6 +2125,9 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         }
         
         TakeMove(pos, move);
+        if (pos->ply == 0) {
+            RootMoveNodes[move.from][move.to] += (Nodes - nodesBeforeMove);
+        }
         
         if(StopSearch) return 0;
         
@@ -2798,8 +2804,9 @@ void SearchPosition(Board *pos, int depth, int wtime, int btime, int winc, int b
         EnsureAccumulatorUpdated(pos, BLACK);
     }
 
-    // Reset killer moves and search stack between positions
+    // Reset killer moves, search stack, and root node stats between positions
     memset(KillerMoves, 0, sizeof(KillerMoves));
+    memset(RootMoveNodes, 0, sizeof(RootMoveNodes));
     ResetSearchStack();
 
     // Scale history scores down between searches to give priority to recent cutoffs
@@ -2834,6 +2841,7 @@ void SearchPosition(Board *pos, int depth, int wtime, int btime, int winc, int b
         if (max_time < 1) max_time = 1;
     }
 
+    int fixedDepth = (depth != -1);
     StopTime = StartTime + max_time;
     if(depth == -1) depth = MAX_DEPTH;
 
@@ -2893,10 +2901,37 @@ void SearchPosition(Board *pos, int depth, int wtime, int btime, int winc, int b
         bestMoveSoFar = SearchRootMultiPV(pos, depth, opt_time, MultiPV);
     } else {
     Move pvLine[MAX_DEPTH];
+    int isTimedGame = (!fixedDepth && movetime == -1 && MaxNodes == 0);
+
+    // Fast exit on 0 or 1 legal move during timed games
+    int effectiveMaxDepth = depth;
+    if (isTimedGame) {
+        Move rootRaw[MAX_MOVES];
+        int rootRawCount = 0;
+        GenerateMoves(pos, rootRaw, &rootRawCount);
+        int rootLegalCount = 0;
+        Move onlyLegal = {NO_SQ, NO_SQ, EMPTY, EMPTY, 0};
+        for (int m = 0; m < rootRawCount; ++m) {
+            if (MakeMove(pos, rootRaw[m])) {
+                TakeMove(pos, rootRaw[m]);
+                onlyLegal = rootRaw[m];
+                rootLegalCount++;
+                if (rootLegalCount > 1) break;
+            }
+        }
+        if (rootLegalCount == 0) {
+            effectiveMaxDepth = 0;
+        } else if (rootLegalCount == 1) {
+            bestMoveSoFar = onlyLegal;
+            effectiveMaxDepth = 1;
+        }
+    }
     
-    int previousScore = 0; 
+    int previousScore = 0;
+    Move prevBestMove = {NO_SQ, NO_SQ, EMPTY, EMPTY, 0};
+    int bestMoveStability = 0;
     
-    for(int d=1; d<=depth; ++d) {
+    for(int d=1; d<=effectiveMaxDepth; ++d) {
         CurrentSearchDepth = d;
         int alpha = -INF;
         int beta = INF;
@@ -2934,6 +2969,7 @@ void SearchPosition(Board *pos, int depth, int wtime, int btime, int winc, int b
         }
         
         if(StopSearch) break;
+        int prevScoreBeforeIter = previousScore;
         previousScore = score;
         
         // FIX: Verify pvLine[0] strictly exists in the legal move list before storing
@@ -2952,6 +2988,13 @@ void SearchPosition(Board *pos, int depth, int wtime, int btime, int winc, int b
                 }
             }
         }
+
+        if (d > 1 && bestMoveSoFar.from != NO_SQ && SameMove(bestMoveSoFar, prevBestMove)) {
+            bestMoveStability++;
+        } else {
+            bestMoveStability = 0;
+        }
+        prevBestMove = bestMoveSoFar;
         
         long t = GetTimeMs() - StartTime;
         printf("info depth %d ", d);
@@ -2977,8 +3020,41 @@ void SearchPosition(Board *pos, int depth, int wtime, int btime, int winc, int b
         
         if (MaxNodes > 0 && Nodes >= MaxNodes) break;
 
-        // Full use of allocated optimal time
-        if(t >= opt_time && depth > 1) break; 
+        // Dynamic Time Management (Node-TM + PV stability + score-drop extension)
+        if (isTimedGame) {
+            long targetTime = opt_time;
+            if (d >= 5 && bestMoveSoFar.from != NO_SQ) {
+                double bestFrac = (Nodes > 0)
+                                ? ((double)RootMoveNodes[bestMoveSoFar.from][bestMoveSoFar.to] / (double)Nodes)
+                                : 0.5;
+                double nodeScale = (1.5 - bestFrac) * 1.35;
+                if (nodeScale < 0.55) nodeScale = 0.55;
+                if (nodeScale > 1.75) nodeScale = 1.75;
+
+                double stabScale = 1.0;
+                if (bestMoveStability == 0) stabScale = 1.20;
+                else if (bestMoveStability == 1) stabScale = 1.05;
+                else if (bestMoveStability <= 3) stabScale = 0.95;
+                else if (bestMoveStability <= 6) stabScale = 0.85;
+                else stabScale = 0.78;
+
+                double dropScale = 1.0;
+                if (abs(score) < MATE_SCORE - MAX_DEPTH && abs(prevScoreBeforeIter) < MATE_SCORE - MAX_DEPTH) {
+                    int scoreDrop = prevScoreBeforeIter - score;
+                    if (scoreDrop > 15) {
+                        dropScale = 1.0 + ((double)scoreDrop / 120.0);
+                        if (dropScale > 1.50) dropScale = 1.50;
+                    }
+                }
+
+                targetTime = (long)((double)opt_time * nodeScale * stabScale * dropScale);
+                if (targetTime < opt_time / 3) targetTime = opt_time / 3;
+                if (targetTime > max_time) targetTime = max_time;
+            }
+            if (t >= targetTime && effectiveMaxDepth > 1) break;
+        } else if (movetime != -1) {
+            if (t >= opt_time && effectiveMaxDepth > 1) break;
+        }
     }
     }
     
