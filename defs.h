@@ -85,16 +85,19 @@ typedef struct Board {
 } Board;
 
 #define TT_CLUSTER_SIZE 4
+#define TT_EVAL_NONE (-32001)
 
 typedef struct {
-    U64 key;
+    uint32_t key;
     int16_t score;
+    int16_t eval;
     uint8_t depth;
     uint8_t flag;
     uint8_t age;
     uint8_t move_from;
     uint8_t move_to;
     uint8_t move_prom;
+    uint8_t pad[2];
 } TTEntry;
 
 typedef struct {

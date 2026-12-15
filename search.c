@@ -1053,12 +1053,20 @@ void ClearTT() {
             TranspositionTable.clusters[i].entries[j].depth = 0;
             TranspositionTable.clusters[i].entries[j].flag = 0;
             TranspositionTable.clusters[i].entries[j].score = 0;
+            TranspositionTable.clusters[i].entries[j].eval = TT_EVAL_NONE;
             TranspositionTable.clusters[i].entries[j].age = 0;
             TranspositionTable.clusters[i].entries[j].move_from = NO_SQ;
             TranspositionTable.clusters[i].entries[j].move_to = NO_SQ;
             TranspositionTable.clusters[i].entries[j].move_prom = EMPTY;
+            TranspositionTable.clusters[i].entries[j].pad[0] = 0;
+            TranspositionTable.clusters[i].entries[j].pad[1] = 0;
         }
     }
+}
+
+static inline uint32_t TTKey32(U64 key) {
+    uint32_t k = (uint32_t)key;
+    return k ? k : 1U;
 }
 
 static inline uint32_t TTIndex(U64 key) {
@@ -1079,9 +1087,10 @@ static inline void PrefetchTT(U64 key) {
 #endif
 }
 
-void StoreTT(U64 key, int depth, int score, int flag, Move move, int ply) {
+void StoreTT(U64 key, int depth, int score, int staticEval, int flag, Move move, int ply) {
     if (!TranspositionTable.clusters) return;
     uint32_t index = TTIndex(key);
+    uint32_t key32 = TTKey32(key);
     TTCluster *cluster = &TranspositionTable.clusters[index];
     
     if (score > MATE_SCORE - MAX_DEPTH) score += ply;
@@ -1091,7 +1100,7 @@ void StoreTT(U64 key, int depth, int score, int flag, Move move, int ply) {
     
     // 1. Check if entry already exists with same key in this cluster
     for (int i = 0; i < TT_CLUSTER_SIZE; ++i) {
-        if (cluster->entries[i].key == key) {
+        if (cluster->entries[i].key == key32) {
             target = &cluster->entries[i];
             break;
         }
@@ -1104,6 +1113,13 @@ void StoreTT(U64 key, int depth, int score, int flag, Move move, int ply) {
                 target->move_from = move.from;
                 target->move_to = move.to;
                 target->move_prom = move.promoted;
+            }
+            if (target->eval == TT_EVAL_NONE && staticEval != TT_EVAL_NONE) {
+                const int nonMateBound = 30000 - MAX_DEPTH - 1;
+                int ev = staticEval;
+                if (ev > nonMateBound) ev = nonMateBound;
+                else if (ev < -nonMateBound) ev = -nonMateBound;
+                target->eval = (int16_t)ev;
             }
             return;
         }
@@ -1130,8 +1146,8 @@ void StoreTT(U64 key, int depth, int score, int flag, Move move, int ply) {
         }
     }
     
-    int sameKey = (target->key == key);
-    target->key = key;
+    int sameKey = (target->key == key32);
+    target->key = key32;
     target->depth = depth;
     target->flag = flag;
     target->age = TTAge;
@@ -1143,6 +1159,15 @@ void StoreTT(U64 key, int depth, int score, int flag, Move move, int ply) {
     else if (score > nonMateBound) tt_score = nonMateBound;
     else if (score < -nonMateBound) tt_score = -nonMateBound;
     target->score = (int16_t)tt_score;
+
+    if (staticEval != TT_EVAL_NONE) {
+        int ev = staticEval;
+        if (ev > nonMateBound) ev = nonMateBound;
+        else if (ev < -nonMateBound) ev = -nonMateBound;
+        target->eval = (int16_t)ev;
+    } else if (!sameKey) {
+        target->eval = TT_EVAL_NONE;
+    }
     
     if (move.from != NO_SQ && !(flag == 1 && target->move_from != NO_SQ)) {
         target->move_from = move.from;
@@ -1158,9 +1183,10 @@ void StoreTT(U64 key, int depth, int score, int flag, Move move, int ply) {
 TTEntry* ProbeTT(U64 key) {
     if (!TranspositionTable.clusters) return NULL;
     uint32_t index = TTIndex(key);
+    uint32_t key32 = TTKey32(key);
     TTCluster *cluster = &TranspositionTable.clusters[index];
     for(int i = 0; i < TT_CLUSTER_SIZE; ++i) {
-        if(cluster->entries[i].key == key) {
+        if(cluster->entries[i].key == key32) {
             return &cluster->entries[i];
         }
     }
@@ -1360,7 +1386,14 @@ int Quiescence(Board *pos, int alpha, int beta, int qply) {
     // TT Probe
     TTEntry* tte = ProbeTT(pos->posKey);
     Move bestMoveTT = {NO_SQ, NO_SQ, EMPTY, EMPTY, 0};
-    if (tte && tte->key == pos->posKey) {
+    int ttHit = 0;
+    int ttScore = 0;
+    int ttFlag = 0;
+    int ttEval = TT_EVAL_NONE;
+    if (tte) {
+        ttHit = 1;
+        ttFlag = tte->flag;
+        ttEval = tte->eval;
         int tt_score = tte->score;
         if (tt_score > 30000 - MAX_DEPTH) {
             tt_score = MATE_SCORE + (tt_score - 30000) - pos->ply;
@@ -1371,11 +1404,12 @@ int Quiescence(Board *pos, int alpha, int beta, int qply) {
         } else if (tt_score < -MATE_SCORE + MAX_DEPTH) {
             tt_score += pos->ply;
         }
+        ttScore = tt_score;
 
         if (!isPvNode) {
-            if (tte->flag == 0) return tt_score;
-            if (tte->flag == 1 && tt_score <= alpha) return tt_score;
-            if (tte->flag == 2 && tt_score >= beta) return tt_score;
+            if (ttFlag == 0) return ttScore;
+            if (ttFlag == 1 && ttScore <= alpha) return ttScore;
+            if (ttFlag == 2 && ttScore >= beta) return ttScore;
         }
 
         bestMoveTT.from = tte->move_from;
@@ -1386,13 +1420,20 @@ int Quiescence(Board *pos, int alpha, int beta, int qply) {
     int inCheck = SqAttacked(pos->king_sq[pos->side], (pos->side ^ 1), pos);
     int oldAlpha = alpha;
     
+    int rawEval = TT_EVAL_NONE;
     int score = -INF;
     // On ne fait le "Stand-Pat" QUE si le roi n'est pas en échec
     if (!inCheck) {
-        score = Evaluate(pos);
+        rawEval = (ttHit && ttEval != TT_EVAL_NONE) ? ttEval : Evaluate(pos);
+        score = rawEval;
+        if (ttHit && abs(ttScore) < MATE_SCORE - MAX_DEPTH) {
+            if (ttFlag == 0 || (ttFlag == 2 && ttScore > score) || (ttFlag == 1 && ttScore < score)) {
+                score = ttScore;
+            }
+        }
         if(score >= beta) {
             if (!(MaxQDepth > 0 && qply > 0)) {
-                StoreTT(pos->posKey, 0, score, 2, bestMoveTT, pos->ply);
+                StoreTT(pos->posKey, 0, score, rawEval, 2, bestMoveTT, pos->ply);
             }
             return score;
         }
@@ -1480,7 +1521,7 @@ int Quiescence(Board *pos, int alpha, int beta, int qply) {
     else if (bestScore > oldAlpha) flag = 0; // Exact
     
     if (!(MaxQDepth > 0 && qply > 0)) {
-        StoreTT(pos->posKey, 0, bestScore, flag, bestMove, pos->ply);
+        StoreTT(pos->posKey, 0, bestScore, rawEval, flag, bestMove, pos->ply);
     }
     return bestScore;
 }
@@ -1522,7 +1563,14 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     // TT Probe
     TTEntry* tte = ProbeTT(pos->posKey);
     Move bestMoveTT = {NO_SQ, NO_SQ, EMPTY, EMPTY, 0};
-    if(tte && tte->key == pos->posKey) {
+    int ttHit = 0;
+    int ttScore = 0;
+    int ttFlag = 0;
+    int ttEval = TT_EVAL_NONE;
+    if(tte) {
+        ttHit = 1;
+        ttFlag = tte->flag;
+        ttEval = tte->eval;
         int score = tte->score;
         if (score > 30000 - MAX_DEPTH) {
             score = MATE_SCORE + (score - 30000) - pos->ply;
@@ -1533,12 +1581,13 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         } else if (score < -MATE_SCORE + MAX_DEPTH) {
             score += pos->ply;
         }
+        ttScore = score;
 
         if(tte->depth >= depth) {
             if(!isPvNode) {
-                if(tte->flag == 0) return score;
-                if(tte->flag == 1 && score <= alpha) return score;
-                if(tte->flag == 2 && score >= beta) return score;
+                if(ttFlag == 0) return ttScore;
+                if(ttFlag == 1 && ttScore <= alpha) return ttScore;
+                if(ttFlag == 2 && ttScore >= beta) return ttScore;
             }
         }
         bestMoveTT.from = tte->move_from;
@@ -1569,9 +1618,18 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         }
     }
 
+    int rawEval = TT_EVAL_NONE;
     int static_eval = -INF;
+    int eval = -INF;
     if (!inCheck) {
-        static_eval = Evaluate(pos);
+        rawEval = (ttHit && ttEval != TT_EVAL_NONE) ? ttEval : Evaluate(pos);
+        static_eval = rawEval;
+        eval = static_eval;
+        if (ttHit && abs(ttScore) < MATE_SCORE - MAX_DEPTH) {
+            if (ttFlag == 0 || (ttFlag == 2 && ttScore > eval) || (ttFlag == 1 && ttScore < eval)) {
+                eval = ttScore;
+            }
+        }
     }
     EvalStack[pos->ply] = static_eval;
 
@@ -1583,13 +1641,13 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     // Reverse Futility Pruning (RFP)
     if (!isPvNode && !inCheck && depth <= 5 && allow_null && abs(beta) < MATE_SCORE - MAX_DEPTH) {
         int margin = 120 * depth - (improving && depth > 1 ? 40 : 0);
-        if (static_eval - margin >= beta) {
-            return static_eval - margin;
+        if (eval - margin >= beta) {
+            return eval - margin;
         }
     }
 
     // Null Move Pruning (uniquement si l'évaluation statique bat déjà beta)
-    if(!isPvNode && allow_null && pos->ply > 0 && depth >= 3 && !inCheck && has_major_pieces && static_eval >= beta && abs(beta) < MATE_SCORE - MAX_DEPTH && pos->hisPly < 1023) {
+    if(!isPvNode && allow_null && pos->ply > 0 && depth >= 3 && !inCheck && has_major_pieces && eval >= beta && abs(beta) < MATE_SCORE - MAX_DEPTH && pos->hisPly < 1023) {
         // Make Null
         int savedEnPas = pos->enPas;
         int savedFifty = pos->fiftyMove;
@@ -1733,7 +1791,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
             // Forward Futility Pruning (depth <= 3, reasonable margin, spare killers)
             if (depth <= 3 && !isKiller && !isKingAttackMove && isQuiet) {
                 int futilityMargin = 100 + 100 * depth;
-                if (static_eval + futilityMargin <= alpha) {
+                if (eval + futilityMargin <= alpha) {
                     movesPruned = 1;
                     continue;
                 }
@@ -1868,9 +1926,9 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         return 0; // Stalemate
     }
     
-    int ttScore = (flag == 1 && movesPruned && bestScore < alpha) ? alpha : bestScore;
-    StoreTT(pos->posKey, depth, ttScore, flag, bestMove, pos->ply);
-    return ttScore;
+    int ttScoreOut = (flag == 1 && movesPruned && bestScore < alpha) ? alpha : bestScore;
+    StoreTT(pos->posKey, depth, ttScoreOut, rawEval, flag, bestMove, pos->ply);
+    return ttScoreOut;
 }
 
 static double RandomUnitDouble(void) {
