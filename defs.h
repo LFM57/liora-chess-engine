@@ -66,6 +66,8 @@ typedef struct Board {
     int ply;
     int hisPly; // Total half-moves
     U64 posKey; // Zobrist
+    U64 pawnKey; // Pawn-only Zobrist
+    U64 nonPawnKey[2]; // Non-pawn Zobrist per color (WHITE, BLACK)
     
     // Incremental Eval Variables
     int eval_mg;
@@ -74,6 +76,8 @@ typedef struct Board {
     
     // History arrays for unmake
     U64 historyPosKey[1024];
+    U64 historyPawnKey[1024];
+    U64 historyNonPawnKey[1024][2];
     int historyMove[1024];
     int historyCastle[1024];
     int historyFifty[1024];

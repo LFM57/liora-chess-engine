@@ -5,6 +5,16 @@ int PvArray[MAX_DEPTH];
 int History[2][64][64];
 static int16_t ContHist[12][64][12][64];
 static int16_t CapHist[12][64][6];
+
+#define CORRHIST_SIZE 16384
+#define CORRHIST_MASK (CORRHIST_SIZE - 1)
+#define CORRHIST_GRAIN 256
+#define CORRHIST_MAX 16384
+
+static int16_t PawnCorrHist[2][CORRHIST_SIZE];
+static int16_t NonPawnCorrHist[2][2][CORRHIST_SIZE];
+static int16_t ContCorrHist[2][12][64];
+
 Move KillerMoves[MAX_DEPTH][2];
 
 #define HIST_MAX 16384
@@ -59,6 +69,45 @@ static inline void UpdateQuietHist(int side, int piece, int from, int to, Search
         if (ss[-1].contHist) UpdateHist16(&ss[-1].contHist[piece][to], clamped);
         if (ss[-2].contHist) UpdateHist16(&ss[-2].contHist[piece][to], clamped);
         if (ss[-4].contHist) UpdateHist16(&ss[-4].contHist[piece][to], clamped);
+    }
+}
+
+static inline int AdjustEvalWithCorrHist(const Board *pos, const SearchStack *ss, int rawEval) {
+    int stm = pos->side;
+    int corr = 0;
+    corr += (int)PawnCorrHist[stm][pos->pawnKey & CORRHIST_MASK] * 120;
+    corr += (int)NonPawnCorrHist[stm][WHITE][pos->nonPawnKey[WHITE] & CORRHIST_MASK] * 90;
+    corr += (int)NonPawnCorrHist[stm][BLACK][pos->nonPawnKey[BLACK] & CORRHIST_MASK] * 90;
+    if (ss && ss[-1].movedPiece != EMPTY && ss[-1].moveTo != NO_SQ) {
+        corr += (int)ContCorrHist[stm][ss[-1].movedPiece][ss[-1].moveTo] * 70;
+    }
+    int adjusted = rawEval + corr / (CORRHIST_GRAIN * 100);
+    const int limit = MATE_SCORE - MAX_DEPTH - 1;
+    if (adjusted > limit) adjusted = limit;
+    else if (adjusted < -limit) adjusted = -limit;
+    return adjusted;
+}
+
+static inline void UpdateCorrEntry(int16_t *entry, int scaledDiff, int weight) {
+    int val = ((int)(*entry) * (1024 - weight) + scaledDiff * weight) / 1024;
+    if (val > CORRHIST_MAX) val = CORRHIST_MAX;
+    else if (val < -CORRHIST_MAX) val = -CORRHIST_MAX;
+    *entry = (int16_t)val;
+}
+
+static inline void UpdateCorrHist(const Board *pos, const SearchStack *ss, int depth, int diff) {
+    int weight = depth * depth + 2 * depth + 1;
+    if (weight > 128) weight = 128;
+    int scaledDiff = diff * CORRHIST_GRAIN;
+    if (scaledDiff > CORRHIST_MAX) scaledDiff = CORRHIST_MAX;
+    else if (scaledDiff < -CORRHIST_MAX) scaledDiff = -CORRHIST_MAX;
+
+    int stm = pos->side;
+    UpdateCorrEntry(&PawnCorrHist[stm][pos->pawnKey & CORRHIST_MASK], scaledDiff, weight);
+    UpdateCorrEntry(&NonPawnCorrHist[stm][WHITE][pos->nonPawnKey[WHITE] & CORRHIST_MASK], scaledDiff, weight);
+    UpdateCorrEntry(&NonPawnCorrHist[stm][BLACK][pos->nonPawnKey[BLACK] & CORRHIST_MASK], scaledDiff, weight);
+    if (ss && ss[-1].movedPiece != EMPTY && ss[-1].moveTo != NO_SQ) {
+        UpdateCorrEntry(&ContCorrHist[stm][ss[-1].movedPiece][ss[-1].moveTo], scaledDiff, weight);
     }
 }
 TT TranspositionTable;
@@ -1104,6 +1153,9 @@ void ClearTT() {
     LastRootMyPawns = -1;
     memset(ContHist, 0, sizeof(ContHist));
     memset(CapHist, 0, sizeof(CapHist));
+    memset(PawnCorrHist, 0, sizeof(PawnCorrHist));
+    memset(NonPawnCorrHist, 0, sizeof(NonPawnCorrHist));
+    memset(ContCorrHist, 0, sizeof(ContCorrHist));
     if (!TranspositionTable.clusters) return;
     for(int i = 0; i < TranspositionTable.numClusters; ++i) {
         for(int j = 0; j < TT_CLUSTER_SIZE; ++j) {
@@ -1483,7 +1535,7 @@ int Quiescence(Board *pos, int alpha, int beta, int qply) {
     // On ne fait le "Stand-Pat" QUE si le roi n'est pas en échec
     if (!inCheck) {
         rawEval = (ttHit && ttEval != TT_EVAL_NONE) ? ttEval : Evaluate(pos);
-        score = rawEval;
+        score = AdjustEvalWithCorrHist(pos, NULL, rawEval);
         if (ttHit && abs(ttScore) < MATE_SCORE - MAX_DEPTH) {
             if (ttFlag == 0 || (ttFlag == 2 && ttScore > score) || (ttFlag == 1 && ttScore < score)) {
                 score = ttScore;
@@ -1681,7 +1733,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     int eval = -INF;
     if (!inCheck) {
         rawEval = (ttHit && ttEval != TT_EVAL_NONE) ? ttEval : Evaluate(pos);
-        static_eval = rawEval;
+        static_eval = AdjustEvalWithCorrHist(pos, ss, rawEval);
         eval = static_eval;
         if (ttHit && abs(ttScore) < MATE_SCORE - MAX_DEPTH) {
             if (ttFlag == 0 || (ttFlag == 2 && ttScore > eval) || (ttFlag == 1 && ttScore < eval)) {
@@ -2033,6 +2085,13 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     }
     
     int ttScoreOut = (flag == 1 && movesPruned && bestScore < alpha) ? alpha : bestScore;
+    int bestIsQuietOrNone = (bestMove.from == NO_SQ) || (bestMove.capture == EMPTY && bestMove.promoted == EMPTY);
+    if (!inCheck && bestIsQuietOrNone && abs(ttScoreOut) < MATE_SCORE - MAX_DEPTH &&
+        (flag == 0 ||
+         (flag == 2 && ttScoreOut > static_eval) ||
+         (flag == 1 && ttScoreOut < static_eval))) {
+        UpdateCorrHist(pos, ss, depth, ttScoreOut - static_eval);
+    }
     StoreTT(pos->posKey, depth, ttScoreOut, rawEval, flag, bestMove, pos->ply);
     return ttScoreOut;
 }
@@ -2960,6 +3019,9 @@ void RunDataGen(int numGames, int maxPlies, int searchDepth, const char *outFile
         memset(History, 0, sizeof(History));
         memset(ContHist, 0, sizeof(ContHist));
         memset(CapHist, 0, sizeof(CapHist));
+        memset(PawnCorrHist, 0, sizeof(PawnCorrHist));
+        memset(NonPawnCorrHist, 0, sizeof(NonPawnCorrHist));
+        memset(ContCorrHist, 0, sizeof(ContCorrHist));
 
         ParseFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", &gPos);
 

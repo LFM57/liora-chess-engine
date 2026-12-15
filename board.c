@@ -457,8 +457,36 @@ void ResetBoard(Board *pos) {
     pos->hisPly = 0;
     pos->castlePerm = 0;
     pos->posKey = 0ULL;
+    pos->pawnKey = 0ULL;
+    pos->nonPawnKey[0] = 0ULL;
+    pos->nonPawnKey[1] = 0ULL;
     pos->accumStack[0].computed[WHITE] = 0;
     pos->accumStack[0].computed[BLACK] = 0;
+}
+
+static inline void ToggleSubKey(Board *pos, int piece, int sq) {
+    U64 k = PieceKeys[piece][sq];
+    if (piece == P || piece == p) {
+        pos->pawnKey ^= k;
+    } else if (piece < 6) {
+        pos->nonPawnKey[WHITE] ^= k;
+    } else if (piece < 12) {
+        pos->nonPawnKey[BLACK] ^= k;
+    }
+}
+
+static void InitSubKeys(Board *pos) {
+    pos->pawnKey = 0ULL;
+    pos->nonPawnKey[0] = 0ULL;
+    pos->nonPawnKey[1] = 0ULL;
+    for (int pc = 0; pc < 12; ++pc) {
+        U64 bb = pos->pieces[pc];
+        while (bb) {
+            int sq = __builtin_ctzll(bb);
+            ToggleSubKey(pos, pc, sq);
+            bb &= bb - 1;
+        }
+    }
 }
 
 U64 GeneratePosKey(const Board *pos) {
@@ -541,6 +569,7 @@ void ParseFen(char *fen, Board *pos) {
     
     pos->pawns[BOTH] = pos->pawns[WHITE] | pos->pawns[BLACK];
     pos->posKey = GeneratePosKey(pos);
+    InitSubKeys(pos);
     InitEval(pos);
 }
 
@@ -896,6 +925,9 @@ int MakeMove(Board *pos, Move move) {
 
     // Preserve history
     pos->historyPosKey[pos->hisPly] = pos->posKey;
+    pos->historyPawnKey[pos->hisPly] = pos->pawnKey;
+    pos->historyNonPawnKey[pos->hisPly][0] = pos->nonPawnKey[0];
+    pos->historyNonPawnKey[pos->hisPly][1] = pos->nonPawnKey[1];
     pos->historyMove[pos->hisPly] = (move.from) | (move.to << 6);
     pos->historyCastle[pos->hisPly] = pos->castlePerm;
     pos->historyFifty[pos->hisPly] = pos->fiftyMove;
@@ -915,31 +947,39 @@ int MakeMove(Board *pos, Move move) {
     
     // --- INCREMENTAL EVAL & HASH UPDATE ---
     pos->posKey ^= PieceKeys[pType][from];
+    ToggleSubKey(pos, pType, from);
     
     if(move.capture != EMPTY) {
         int capSq = to;
         if(move.move_type == 1) capSq = (side == WHITE) ? to - 8 : to + 8;
         pos->phase -= PhaseWeights[move.capture % 6];
         pos->posKey ^= PieceKeys[move.capture][capSq];
+        ToggleSubKey(pos, move.capture, capSq);
     }
     
     if(move.promoted != EMPTY) {
         pos->phase += PhaseWeights[move.promoted % 6];
         pos->phase -= PhaseWeights[P]; 
         pos->posKey ^= PieceKeys[move.promoted][to];
+        ToggleSubKey(pos, move.promoted, to);
     } else {
         pos->posKey ^= PieceKeys[pType][to];
+        ToggleSubKey(pos, pType, to);
     }
     
     if(move.move_type == 2) {
         if(to == G1) { 
             pos->posKey ^= PieceKeys[R][H1] ^ PieceKeys[R][F1];
+            pos->nonPawnKey[WHITE] ^= PieceKeys[R][H1] ^ PieceKeys[R][F1];
         } else if(to == C1) { 
             pos->posKey ^= PieceKeys[R][A1] ^ PieceKeys[R][D1];
+            pos->nonPawnKey[WHITE] ^= PieceKeys[R][A1] ^ PieceKeys[R][D1];
         } else if(to == G8) { 
             pos->posKey ^= PieceKeys[r][H8] ^ PieceKeys[r][F8];
+            pos->nonPawnKey[BLACK] ^= PieceKeys[r][H8] ^ PieceKeys[r][F8];
         } else if(to == C8) { 
             pos->posKey ^= PieceKeys[r][A8] ^ PieceKeys[r][D8];
+            pos->nonPawnKey[BLACK] ^= PieceKeys[r][A8] ^ PieceKeys[r][D8];
         }
     }
 
@@ -1151,6 +1191,9 @@ void TakeMove(Board *pos, Move move) {
     pos->fiftyMove = pos->historyFifty[pos->hisPly - 1];
     pos->enPas = pos->historyEnPas[pos->hisPly - 1];
     pos->posKey = pos->historyPosKey[pos->hisPly - 1];
+    pos->pawnKey = pos->historyPawnKey[pos->hisPly - 1];
+    pos->nonPawnKey[0] = pos->historyNonPawnKey[pos->hisPly - 1][0];
+    pos->nonPawnKey[1] = pos->historyNonPawnKey[pos->hisPly - 1][1];
     
     if (!NNUE_Loaded) {
         pos->eval_mg = pos->historyEvalMG[pos->hisPly - 1];
