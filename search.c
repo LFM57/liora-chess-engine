@@ -29,8 +29,10 @@ typedef struct {
 } SearchStack;
 
 static SearchStack SearchStackBuf[MAX_DEPTH + 10];
+static int NmpMinPly = 0;
 
 static void ResetSearchStack(void) {
+    NmpMinPly = 0;
     Move noMove = {NO_SQ, NO_SQ, EMPTY, EMPTY, 0};
     for (int i = 0; i < MAX_DEPTH + 10; ++i) {
         SearchStackBuf[i].staticEval = -INF;
@@ -1760,6 +1762,17 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         }
     }
 
+    // Razoring
+    if (!excluded && !isPvNode && !inCheck && depth <= 3 && abs(alpha) < MATE_SCORE - MAX_DEPTH) {
+        int razorMargin = 250 + 150 * depth;
+        if (eval + razorMargin <= alpha) {
+            int qScore = Quiescence(pos, alpha, alpha + 1, 0);
+            if (qScore <= alpha) {
+                return qScore;
+            }
+        }
+    }
+
     // Reverse Futility Pruning (RFP)
     if (!excluded && !isPvNode && !inCheck && depth <= 5 && allow_null && abs(beta) < MATE_SCORE - MAX_DEPTH) {
         int margin = 120 * depth - (improving && depth > 1 ? 40 : 0);
@@ -1768,8 +1781,10 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         }
     }
 
-    // Null Move Pruning (uniquement si l'évaluation statique bat déjà beta)
-    if(!excluded && !isPvNode && allow_null && pos->ply > 0 && depth >= 3 && !inCheck && has_major_pieces && eval >= beta && abs(beta) < MATE_SCORE - MAX_DEPTH && pos->hisPly < 1023) {
+    // Null Move Pruning (eval-scaled R + high-depth verification search)
+    if(!excluded && !isPvNode && allow_null && pos->ply > 0 && pos->ply >= NmpMinPly &&
+       depth >= 3 && !inCheck && has_major_pieces && eval >= beta &&
+       abs(beta) < MATE_SCORE - MAX_DEPTH && pos->hisPly < 1023) {
         // Make Null
         int savedEnPas = pos->enPas;
         int savedFifty = pos->fiftyMove;
@@ -1781,6 +1796,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         ss->movedPiece = EMPTY;
         ss->moveTo = NO_SQ;
         ss->contHist = NULL;
+        ss[1].doubleExt = ss->doubleExt;
         pos->ply++;
         pos->hisPly++;
         pos->posKey ^= SideKey;
@@ -1802,9 +1818,10 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         Move nullPv[MAX_DEPTH]; // Dummy
         nullPv[0].from = NO_SQ;
         
-        // NMP Adaptatif : La réduction de profondeur est proportionnelle à la profondeur actuelle
-        // Plus on cherche profond, plus on coupe fort l'arbre (Minimum 3)
-        int R = 3 + depth / 6; 
+        int evalMargin = (eval - beta) / 200;
+        if (evalMargin > 3) evalMargin = 3;
+        if (evalMargin < 0) evalMargin = 0;
+        int R = 3 + depth / 4 + evalMargin;
         int val = -Negamax(pos, depth - 1 - R, -beta, -beta + 1, 0, !cutNode, ss + 1, nullPv);
         
         // Undo null
@@ -1818,7 +1835,19 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         if(StopSearch) return 0;
         if(val >= beta) {
             if (val >= MATE_SCORE - MAX_DEPTH) val = beta;
-            return val;
+            if (depth < 12 || NmpMinPly > 0) {
+                return val;
+            }
+            // High-depth verification search to guard against endgame zugzwang
+            NmpMinPly = pos->ply + (3 * (depth - R)) / 4;
+            Move verifPv[MAX_DEPTH];
+            verifPv[0].from = NO_SQ;
+            int v = Negamax(pos, depth - R, beta - 1, beta, 0, cutNode, ss, verifPv);
+            NmpMinPly = 0;
+            if (StopSearch) return 0;
+            if (v >= beta) {
+                return val;
+            }
         }
     }
     
@@ -1918,9 +1947,9 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
                        bestScore > -MATE_SCORE + MAX_DEPTH && abs(alpha) < MATE_SCORE - MAX_DEPTH;
 
         if (canPrune) {
-            // LMP
-            if (depth <= 3 && isQuiet) {
-                int lmpThreshold = 3 + 2 * depth * depth;
+            // LMP (tighter when not improving)
+            if (depth <= 4 && isQuiet) {
+                int lmpThreshold = (3 + depth * depth) / (2 - improving);
                 if (movesSearched >= lmpThreshold) {
                     movesPruned = 1;
                     continue;
@@ -2025,32 +2054,46 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         } else {
             // Late Move Reduction (LMR) + Principal Variation Search (PVS)
             int reduction = 0;
-            if(depth >= 3 && movesSearched > (isPvNode ? 4 : 2) && isQuiet && !inCheck && !givesCheck) {
+            int isBadCapture = (!isQuiet && move.promoted == EMPTY && moveScores[i] < 0);
+            if(depth >= 3 && movesSearched > (isPvNode ? 4 : 2) && (isQuiet || isBadCapture) && !inCheck && !givesCheck) {
                 int d = (depth < MAX_DEPTH) ? depth : MAX_DEPTH - 1;
                 int m = (movesSearched < MAX_MOVES) ? movesSearched : MAX_MOVES - 1;
-                reduction = LmrTable[d][m];
+                if (isQuiet) {
+                    reduction = LmrTable[d][m];
 
-                if (isPvNode) reduction--;
+                    if (isPvNode) reduction--;
 
-                if (cutNode) reduction += 2;
+                    if (cutNode) reduction += 2;
 
-                if (!improving) reduction++;
+                    if (!improving) reduction++;
 
-                if (ttMoveIsTactical) reduction++;
+                    if (ttMoveIsTactical) reduction++;
 
-                if (isKiller) {
-                    reduction--;
+                    if (isKiller) {
+                        reduction--;
+                    }
+
+                    if (isKingAttackMove) {
+                        reduction--;
+                    }
+
+                    int qHist = GetQuietHist(pos->side ^ 1, movedPiece, move.from, move.to, ss);
+                    int histReduction = qHist / 8192;
+                    if (histReduction > 2) histReduction = 2;
+                    if (histReduction < -2) histReduction = -2;
+                    reduction -= histReduction;
+                } else {
+                    // Bad-capture LMR scaled by capture history
+                    reduction = LmrTable[d][m] / 2;
+                    if (cutNode) reduction++;
+                    if (!improving) reduction++;
+                    int capHist = (movedPiece >= P && movedPiece <= k && move.capture != EMPTY)
+                                  ? CapHist[movedPiece][move.to][move.capture % 6] : 0;
+                    int capRed = capHist / 8192;
+                    if (capRed > 1) capRed = 1;
+                    if (capRed < -1) capRed = -1;
+                    reduction -= capRed;
                 }
-
-                if (isKingAttackMove) {
-                    reduction--;
-                }
-
-                int qHist = GetQuietHist(pos->side ^ 1, movedPiece, move.from, move.to, ss);
-                int histReduction = qHist / 8192;
-                if (histReduction > 2) histReduction = 2;
-                if (histReduction < -2) histReduction = -2;
-                reduction -= histReduction;
 
                 if (reduction < 0) reduction = 0;
                 if (reduction > newDepth - 1) reduction = (newDepth > 1) ? (newDepth - 1) : 0;
@@ -2059,10 +2102,16 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
             // Step 1: Zero-Window search with reduction
             score = -Negamax(pos, newDepth - reduction, -alpha - 1, -alpha, 1, 1, ss + 1, childPv);
             
-            // Step 2: Re-search without reduction if reduced search beat alpha
+            // Step 2: Deeper/shallower re-search if reduced search beat alpha
             if(score > alpha && reduction > 0) {
-                childPv[0].from = NO_SQ;
-                score = -Negamax(pos, newDepth, -alpha - 1, -alpha, 1, !cutNode, ss + 1, childPv);
+                int doDeeper = (score > bestScore + 50 + 2 * newDepth) ? 1 : 0;
+                int doShallower = (score < bestScore + newDepth) ? 1 : 0;
+                int reDepth = newDepth + doDeeper - doShallower;
+                if (reDepth >= MAX_DEPTH - 1) reDepth = MAX_DEPTH - 2;
+                if (reDepth > newDepth - reduction) {
+                    childPv[0].from = NO_SQ;
+                    score = -Negamax(pos, reDepth, -alpha - 1, -alpha, 1, !cutNode, ss + 1, childPv);
+                }
             }
             
             // Step 3: Full window search if move beat alpha and did not already fail high
