@@ -1861,33 +1861,21 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         return 0; // Stalemate
     }
     
-    // Move Ordering
-    // Score moves
+    // Deferred Move Ordering: place TT move at index 0 and skip scoring other moves if it cuts off
     int moveScores[MAX_MOVES];
-    for(int i=0; i<count; ++i) {
-        moveScores[i] = 0;
-        if(moves[i].from == bestMoveTT.from && moves[i].to == bestMoveTT.to && moves[i].promoted == bestMoveTT.promoted) moveScores[i] = 2000000;
-        else if(moves[i].promoted != EMPTY) moveScores[i] = 150000 + moves[i].promoted;
-        else if(moves[i].capture != EMPTY) {
-            int movedPiece = pos->board[moves[i].from];
-            int attacker = (movedPiece != EMPTY) ? (movedPiece % 6) : P;
-            int victim = moves[i].capture % 6;
-            int capHist = (movedPiece >= P && movedPiece <= k) ? CapHist[movedPiece][moves[i].to][victim] : 0;
-            if (SEE(pos, moves[i], -capHist / 64)) {
-                moveScores[i] = 100000 + MvvLva[attacker][victim] + capHist / 8;
-            } else {
-                moveScores[i] = -100000 + MvvLva[attacker][victim] + capHist / 8;
-            }
-        }
-        else {
-            if(moves[i].from == KillerMoves[pos->ply][0].from && moves[i].to == KillerMoves[pos->ply][0].to) moveScores[i] = 90000;
-            else if(moves[i].from == KillerMoves[pos->ply][1].from && moves[i].to == KillerMoves[pos->ply][1].to) moveScores[i] = 80000;
-            else {
-                int movedPiece = pos->board[moves[i].from];
-                int hScore = GetQuietHist(pos->side, movedPiece, moves[i].from, moves[i].to, ss);
-                if (hScore > 70000) hScore = 70000;
-                else if (hScore < -70000) hScore = -70000;
-                moveScores[i] = hScore;
+    int hasTTMoveInList = 0;
+    int movesScored = 0;
+    if (bestMoveTT.from != NO_SQ) {
+        for (int i = 0; i < count; ++i) {
+            if (moves[i].from == bestMoveTT.from && moves[i].to == bestMoveTT.to && moves[i].promoted == bestMoveTT.promoted) {
+                if (i != 0) {
+                    Move tmp = moves[0];
+                    moves[0] = moves[i];
+                    moves[i] = tmp;
+                }
+                moveScores[0] = 2000000;
+                hasTTMoveInList = 1;
+                break;
             }
         }
     }
@@ -1910,13 +1898,56 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     Move childPv[MAX_DEPTH];
     
     for(int i=0; i<count; ++i) {
-        // Selection Sort one by one
-        int maxS = -2000000000; int maxI = i;
-        for(int j=i; j<count; ++j) {
-            if(moveScores[j] > maxS) { maxS = moveScores[j]; maxI = j; }
+        if (!(i == 0 && hasTTMoveInList)) {
+            if (!movesScored) {
+                const int16_t (*ch1)[64] = ss[-1].contHist;
+                const int16_t (*ch2)[64] = ss[-2].contHist;
+                const int16_t (*ch4)[64] = ss[-4].contHist;
+                const Move k0 = KillerMoves[pos->ply][0];
+                const Move k1 = KillerMoves[pos->ply][1];
+                for (int m = i; m < count; ++m) {
+                    if (moves[m].promoted != EMPTY) {
+                        moveScores[m] = 150000 + moves[m].promoted;
+                    } else if (moves[m].capture != EMPTY) {
+                        int mp = pos->board[moves[m].from];
+                        int attacker = (mp != EMPTY) ? (mp % 6) : P;
+                        int victim = moves[m].capture % 6;
+                        int capHist = (mp >= P && mp <= k) ? CapHist[mp][moves[m].to][victim] : 0;
+                        if (SEE(pos, moves[m], -capHist / 64)) {
+                            moveScores[m] = 100000 + MvvLva[attacker][victim] + capHist / 8;
+                        } else {
+                            moveScores[m] = -100000 + MvvLva[attacker][victim] + capHist / 8;
+                        }
+                    } else if (moves[m].from == k0.from && moves[m].to == k0.to) {
+                        moveScores[m] = 90000;
+                    } else if (moves[m].from == k1.from && moves[m].to == k1.to) {
+                        moveScores[m] = 80000;
+                    } else {
+                        int mp = pos->board[moves[m].from];
+                        int hScore = History[pos->side][moves[m].from][moves[m].to];
+                        if (mp >= P && mp <= k) {
+                            int to = moves[m].to;
+                            if (ch1) hScore += ch1[mp][to];
+                            if (ch2) hScore += ch2[mp][to];
+                            if (ch4) hScore += ch4[mp][to];
+                        }
+                        if (hScore > 70000) hScore = 70000;
+                        else if (hScore < -70000) hScore = -70000;
+                        moveScores[m] = hScore;
+                    }
+                }
+                movesScored = 1;
+            }
+            // Selection Sort one by one
+            int maxS = -2000000000; int maxI = i;
+            for(int j=i; j<count; ++j) {
+                if(moveScores[j] > maxS) { maxS = moveScores[j]; maxI = j; }
+            }
+            if (maxI != i) {
+                Move temp = moves[i]; moves[i] = moves[maxI]; moves[maxI] = temp;
+                int tempS = moveScores[i]; moveScores[i] = moveScores[maxI]; moveScores[maxI] = tempS;
+            }
         }
-        Move temp = moves[i]; moves[i] = moves[maxI]; moves[maxI] = temp;
-        int tempS = moveScores[i]; moveScores[i] = moveScores[maxI]; moveScores[maxI] = tempS;
         
         Move move = moves[i];
         if (excluded && move.from == ss->excludedMove.from &&
