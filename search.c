@@ -3,8 +3,64 @@
 // Globals
 int PvArray[MAX_DEPTH];
 int History[2][64][64];
+static int16_t ContHist[12][64][12][64];
+static int16_t CapHist[12][64][6];
 Move KillerMoves[MAX_DEPTH][2];
-int EvalStack[1024];
+
+#define HIST_MAX 16384
+
+typedef struct {
+    int staticEval;
+    int movedPiece;
+    int moveTo;
+    Move excludedMove;
+    int doubleExt;
+    int16_t (*contHist)[64];
+} SearchStack;
+
+static SearchStack SearchStackBuf[MAX_DEPTH + 10];
+
+static void ResetSearchStack(void) {
+    Move noMove = {NO_SQ, NO_SQ, EMPTY, EMPTY, 0};
+    for (int i = 0; i < MAX_DEPTH + 10; ++i) {
+        SearchStackBuf[i].staticEval = -INF;
+        SearchStackBuf[i].movedPiece = EMPTY;
+        SearchStackBuf[i].moveTo = NO_SQ;
+        SearchStackBuf[i].excludedMove = noMove;
+        SearchStackBuf[i].doubleExt = 0;
+        SearchStackBuf[i].contHist = NULL;
+    }
+}
+
+static inline void UpdateHist16(int16_t *entry, int bonus) {
+    int clamped = bonus;
+    if (clamped > HIST_MAX) clamped = HIST_MAX;
+    else if (clamped < -HIST_MAX) clamped = -HIST_MAX;
+    *entry = (int16_t)(*entry + clamped - (*entry * abs(clamped)) / HIST_MAX);
+}
+
+static inline int GetQuietHist(int side, int piece, int from, int to, const SearchStack *ss) {
+    int score = History[side][from][to];
+    if (piece >= P && piece <= k) {
+        if (ss[-1].contHist) score += ss[-1].contHist[piece][to];
+        if (ss[-2].contHist) score += ss[-2].contHist[piece][to];
+        if (ss[-4].contHist) score += ss[-4].contHist[piece][to];
+    }
+    return score;
+}
+
+static inline void UpdateQuietHist(int side, int piece, int from, int to, SearchStack *ss, int bonus) {
+    int clamped = bonus;
+    if (clamped > HIST_MAX) clamped = HIST_MAX;
+    else if (clamped < -HIST_MAX) clamped = -HIST_MAX;
+    int cur = History[side][from][to];
+    History[side][from][to] = cur + clamped - (cur * abs(clamped)) / HIST_MAX;
+    if (piece >= P && piece <= k) {
+        if (ss[-1].contHist) UpdateHist16(&ss[-1].contHist[piece][to], clamped);
+        if (ss[-2].contHist) UpdateHist16(&ss[-2].contHist[piece][to], clamped);
+        if (ss[-4].contHist) UpdateHist16(&ss[-4].contHist[piece][to], clamped);
+    }
+}
 TT TranspositionTable;
 _Static_assert(sizeof(TTEntry) == 16, "TTEntry must be 16 bytes");
 _Static_assert(sizeof(TTCluster) == 64, "TTCluster must be 64 bytes");
@@ -1046,6 +1102,8 @@ void ClearTT() {
     LastRootMyQueen = -1;
     LastRootEnemyQueen = -1;
     LastRootMyPawns = -1;
+    memset(ContHist, 0, sizeof(ContHist));
+    memset(CapHist, 0, sizeof(CapHist));
     if (!TranspositionTable.clusters) return;
     for(int i = 0; i < TranspositionTable.numClusters; ++i) {
         for(int j = 0; j < TT_CLUSTER_SIZE; ++j) {
@@ -1526,7 +1584,7 @@ int Quiescence(Board *pos, int alpha, int beta, int qply) {
     return bestScore;
 }
 
-int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutNode, Move* pv) {
+int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutNode, SearchStack *ss, Move* pv) {
     // Init PV
     pv[0].from = NO_SQ; // Null move terminator
     
@@ -1631,11 +1689,15 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
             }
         }
     }
-    EvalStack[pos->ply] = static_eval;
+    ss->staticEval = static_eval;
 
     int improving = 0;
-    if (!inCheck && pos->ply >= 2 && EvalStack[pos->ply - 2] != -INF) {
-        improving = (static_eval > EvalStack[pos->ply - 2]);
+    if (!inCheck) {
+        if (ss[-2].staticEval != -INF) {
+            improving = (static_eval > ss[-2].staticEval);
+        } else if (ss[-4].staticEval != -INF) {
+            improving = (static_eval > ss[-4].staticEval);
+        }
     }
 
     // Reverse Futility Pruning (RFP)
@@ -1656,7 +1718,9 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         pos->historyPosKey[pos->hisPly] = pos->posKey;
         pos->fiftyMove = 0;
         pos->side ^= 1;
-        EvalStack[pos->ply] = -INF;
+        ss->movedPiece = EMPTY;
+        ss->moveTo = NO_SQ;
+        ss->contHist = NULL;
         pos->ply++;
         pos->hisPly++;
         pos->posKey ^= SideKey;
@@ -1681,12 +1745,11 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         // NMP Adaptatif : La réduction de profondeur est proportionnelle à la profondeur actuelle
         // Plus on cherche profond, plus on coupe fort l'arbre (Minimum 3)
         int R = 3 + depth / 6; 
-        int val = -Negamax(pos, depth - 1 - R, -beta, -beta + 1, 0, !cutNode, nullPv);
+        int val = -Negamax(pos, depth - 1 - R, -beta, -beta + 1, 0, !cutNode, ss + 1, nullPv);
         
         // Undo null
         pos->side ^= 1;
         pos->ply--;
-        EvalStack[pos->ply] = static_eval;
         pos->hisPly--;
         pos->enPas = savedEnPas;
         pos->fiftyMove = savedFifty;
@@ -1716,20 +1779,25 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         if(moves[i].from == bestMoveTT.from && moves[i].to == bestMoveTT.to && moves[i].promoted == bestMoveTT.promoted) moveScores[i] = 2000000;
         else if(moves[i].promoted != EMPTY) moveScores[i] = 150000 + moves[i].promoted;
         else if(moves[i].capture != EMPTY) {
-            int type = GetPieceAt(pos, moves[i].from, pos->side);
-            int attacker = (type != EMPTY) ? (type % 6) : P;
-            if (SEE(pos, moves[i], 0)) {
-                moveScores[i] = 100000 + MvvLva[attacker][moves[i].capture % 6];
+            int movedPiece = pos->board[moves[i].from];
+            int attacker = (movedPiece != EMPTY) ? (movedPiece % 6) : P;
+            int victim = moves[i].capture % 6;
+            int capHist = (movedPiece >= P && movedPiece <= k) ? CapHist[movedPiece][moves[i].to][victim] : 0;
+            if (SEE(pos, moves[i], -capHist / 64)) {
+                moveScores[i] = 100000 + MvvLva[attacker][victim] + capHist / 8;
             } else {
-                moveScores[i] = -100000 + MvvLva[attacker][moves[i].capture % 6];
+                moveScores[i] = -100000 + MvvLva[attacker][victim] + capHist / 8;
             }
         }
         else {
             if(moves[i].from == KillerMoves[pos->ply][0].from && moves[i].to == KillerMoves[pos->ply][0].to) moveScores[i] = 90000;
             else if(moves[i].from == KillerMoves[pos->ply][1].from && moves[i].to == KillerMoves[pos->ply][1].to) moveScores[i] = 80000;
             else {
-                int hScore = History[pos->side][moves[i].from][moves[i].to];
-                moveScores[i] = (hScore > 70000) ? 70000 : hScore;
+                int movedPiece = pos->board[moves[i].from];
+                int hScore = GetQuietHist(pos->side, movedPiece, moves[i].from, moves[i].to, ss);
+                if (hScore > 70000) hScore = 70000;
+                else if (hScore < -70000) hScore = -70000;
+                moveScores[i] = hScore;
             }
         }
     }
@@ -1742,7 +1810,12 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
     int flag = 1; // Alpha
     
     Move quietMovesSearched[MAX_MOVES];
+    int quietPiecesSearched[MAX_MOVES];
     int quietCount = 0;
+
+    Move capMovesSearched[MAX_MOVES];
+    int capPiecesSearched[MAX_MOVES];
+    int capCount = 0;
     
     Move childPv[MAX_DEPTH];
     
@@ -1757,6 +1830,7 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         
         Move move = moves[i];
         int isQuiet = (move.capture == EMPTY && move.promoted == EMPTY);
+        int movedPiece = pos->board[move.from];
         int isKiller = (move.from == KillerMoves[pos->ply][0].from && move.to == KillerMoves[pos->ply][0].to) ||
                        (move.from == KillerMoves[pos->ply][1].from && move.to == KillerMoves[pos->ply][1].to);
 
@@ -1767,9 +1841,9 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
             if (eksq >= 0 && eksq < 64) {
                 int ekf = eksq % 8;
                 int toF = move.to % 8;
-                int movedPiece = (move.promoted != EMPTY) ? move.promoted : pos->board[move.from];
+                int finalPiece = (move.promoted != EMPTY) ? move.promoted : movedPiece;
                 if ((KingAttacks[eksq] & SetMask[move.to]) ||
-                    ((movedPiece == P || movedPiece == p) && abs(toF - ekf) <= 1)) {
+                    ((finalPiece == P || finalPiece == p) && abs(toF - ekf) <= 1)) {
                     isKingAttackMove = 1;
                 }
             }
@@ -1797,10 +1871,21 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
                 }
             }
 
-            // SEE Pruning (quadratic for quiets, linear for captures, exclude promotions)
+            // Quiet History Pruning (low depth)
+            if (depth <= 2 && !isKiller && !isKingAttackMove && isQuiet) {
+                int qHist = GetQuietHist(pos->side, movedPiece, move.from, move.to, ss);
+                if (qHist < -4000 * depth) {
+                    movesPruned = 1;
+                    continue;
+                }
+            }
+
+            // SEE Pruning (quadratic for quiets, linear for captures adjusted by CapHist, exclude promotions)
             if (depth <= 5 && !isKiller && move.promoted == EMPTY) {
+                int capHist = (!isQuiet && movedPiece >= P && movedPiece <= k && move.capture != EMPTY)
+                              ? CapHist[movedPiece][move.to][move.capture % 6] : 0;
                 int seeThreshold = isQuiet
-                                 ? (-20 * depth * depth) : (-100 * depth);
+                                 ? (-20 * depth * depth) : (-100 * depth - capHist / 32);
                 if (!SEE(pos, move, seeThreshold)) {
                     movesPruned = 1;
                     continue;
@@ -1814,20 +1899,30 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
         // Détecter si le coup joué donne échec
         int givesCheck = SqAttacked(pos->king_sq[pos->side], (pos->side ^ 1), pos);
         
+        ss->movedPiece = movedPiece;
+        ss->moveTo = move.to;
+        ss->contHist = (movedPiece >= P && movedPiece <= k) ? ContHist[movedPiece][move.to] : NULL;
+
         movesSearched++;
-        if (move.capture == EMPTY && move.promoted == EMPTY) {
-            quietMovesSearched[quietCount++] = move;
+        if (isQuiet) {
+            quietMovesSearched[quietCount] = move;
+            quietPiecesSearched[quietCount] = movedPiece;
+            quietCount++;
+        } else if (move.capture != EMPTY) {
+            capMovesSearched[capCount] = move;
+            capPiecesSearched[capCount] = movedPiece;
+            capCount++;
         }
         childPv[0].from = NO_SQ;
         
         int score;
         if(movesSearched == 1) {
             // Full window search for first move
-            score = -Negamax(pos, depth - 1, -beta, -alpha, 1, isPvNode ? 0 : !cutNode, childPv);
+            score = -Negamax(pos, depth - 1, -beta, -alpha, 1, isPvNode ? 0 : !cutNode, ss + 1, childPv);
         } else {
             // Late Move Reduction (LMR) + Principal Variation Search (PVS)
             int reduction = 0;
-            if(depth >= 3 && movesSearched > (isPvNode ? 4 : 2) && move.capture == EMPTY && move.promoted == EMPTY && !inCheck && !givesCheck) {
+            if(depth >= 3 && movesSearched > (isPvNode ? 4 : 2) && isQuiet && !inCheck && !givesCheck) {
                 int d = (depth < MAX_DEPTH) ? depth : MAX_DEPTH - 1;
                 int m = (movesSearched < MAX_MOVES) ? movesSearched : MAX_MOVES - 1;
                 reduction = LmrTable[d][m];
@@ -1848,7 +1943,8 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
                     reduction--;
                 }
 
-                int histReduction = History[pos->side ^ 1][move.from][move.to] / 4096;
+                int qHist = GetQuietHist(pos->side ^ 1, movedPiece, move.from, move.to, ss);
+                int histReduction = qHist / 8192;
                 if (histReduction > 2) histReduction = 2;
                 if (histReduction < -2) histReduction = -2;
                 reduction -= histReduction;
@@ -1858,18 +1954,18 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
             }
             
             // Step 1: Zero-Window search with reduction
-            score = -Negamax(pos, depth - 1 - reduction, -alpha - 1, -alpha, 1, 1, childPv);
+            score = -Negamax(pos, depth - 1 - reduction, -alpha - 1, -alpha, 1, 1, ss + 1, childPv);
             
             // Step 2: Re-search without reduction if reduced search beat alpha
             if(score > alpha && reduction > 0) {
                 childPv[0].from = NO_SQ;
-                score = -Negamax(pos, depth - 1, -alpha - 1, -alpha, 1, !cutNode, childPv);
+                score = -Negamax(pos, depth - 1, -alpha - 1, -alpha, 1, !cutNode, ss + 1, childPv);
             }
             
             // Step 3: Full window search if move beat alpha and did not already fail high
             if(score > alpha && score < beta) {
                 childPv[0].from = NO_SQ;
-                score = -Negamax(pos, depth - 1, -beta, -alpha, 1, 0, childPv);
+                score = -Negamax(pos, depth - 1, -beta, -alpha, 1, 0, ss + 1, childPv);
             }
         }
         
@@ -1895,23 +1991,33 @@ int Negamax(Board *pos, int depth, int alpha, int beta, int allow_null, int cutN
                 pv[j+1].from = NO_SQ; // Terminator
                 
                 if(alpha >= beta) {
-                    // Store Killer / History
-                    if(move.capture == EMPTY && move.promoted == EMPTY) {
+                    int bonus = 250 * depth - 150;
+                    if (bonus > 2000) bonus = 2000;
+                    if (bonus < 50) bonus = 50;
+
+                    if(isQuiet) {
                         if (move.from != KillerMoves[pos->ply][0].from || move.to != KillerMoves[pos->ply][0].to) {
                             KillerMoves[pos->ply][1] = KillerMoves[pos->ply][0];
                             KillerMoves[pos->ply][0] = move;
                         }
                         
-                        // Clamped History Update to prevent table overflow & order inversions
-                        int bonus = depth * depth;
-                        if (bonus > 400) bonus = 400;
-                        int cur = History[pos->side][move.from][move.to];
-                        History[pos->side][move.from][move.to] = cur + bonus - (cur * bonus / 16384);
+                        UpdateQuietHist(pos->side, movedPiece, move.from, move.to, ss, bonus);
                         
                         for (int k = 0; k < quietCount; k++) {
                             if (quietMovesSearched[k].from == move.from && quietMovesSearched[k].to == move.to) continue;
-                            int c = History[pos->side][quietMovesSearched[k].from][quietMovesSearched[k].to];
-                            History[pos->side][quietMovesSearched[k].from][quietMovesSearched[k].to] = c - bonus - (c * bonus / 16384);
+                            UpdateQuietHist(pos->side, quietPiecesSearched[k], quietMovesSearched[k].from, quietMovesSearched[k].to, ss, -bonus);
+                        }
+                    } else if (move.capture != EMPTY && movedPiece >= P && movedPiece <= k) {
+                        UpdateHist16(&CapHist[movedPiece][move.to][move.capture % 6], bonus);
+                    }
+
+                    // Penalize previously tried captures that failed to cause a cutoff
+                    for (int k = 0; k < capCount; k++) {
+                        if (capMovesSearched[k].from == move.from && capMovesSearched[k].to == move.to &&
+                            capMovesSearched[k].promoted == move.promoted) continue;
+                        int cp = capPiecesSearched[k];
+                        if (cp >= P && cp <= k) {
+                            UpdateHist16(&CapHist[cp][capMovesSearched[k].to][capMovesSearched[k].capture % 6], -bonus);
                         }
                     }
                     flag = 2; // Beta
@@ -2130,7 +2236,9 @@ static Move SearchRootWindowed(Board *pos, int maxDepth, long optTime, const Str
 
     for (int d = 1; d <= maxDepth; ++d) {
         CurrentSearchDepth = d;
-        EvalStack[0] = rootEval;
+        ResetSearchStack();
+        SearchStack *rootSS = &SearchStackBuf[4];
+        rootSS->staticEval = rootEval;
         SortMovesByScore(legalMoves, moveOrderScores, numLegal);
 
         // Pass 1: Single-PV Root Search
@@ -2142,18 +2250,23 @@ static Move SearchRootWindowed(Board *pos, int maxDepth, long optTime, const Str
         bestPv[0].from = NO_SQ;
 
         for (int m = 0; m < numLegal; ++m) {
+            int mp = pos->board[legalMoves[m].from];
             if (!MakeMove(pos, legalMoves[m])) continue;
+
+            rootSS->movedPiece = mp;
+            rootSS->moveTo = legalMoves[m].to;
+            rootSS->contHist = (mp >= P && mp <= k) ? ContHist[mp][legalMoves[m].to] : NULL;
 
             Move childPv[MAX_DEPTH];
             childPv[0].from = NO_SQ;
             int score;
             if (bestIdx == -1) {
-                score = -Negamax(pos, d - 1, -beta, -alpha, 1, 0, childPv);
+                score = -Negamax(pos, d - 1, -beta, -alpha, 1, 0, rootSS + 1, childPv);
             } else {
-                score = -Negamax(pos, d - 1, -alpha - 1, -alpha, 1, 1, childPv);
+                score = -Negamax(pos, d - 1, -alpha - 1, -alpha, 1, 1, rootSS + 1, childPv);
                 if (!StopSearch && score > alpha && score < beta) {
                     childPv[0].from = NO_SQ;
-                    score = -Negamax(pos, d - 1, -beta, -alpha, 1, 0, childPv);
+                    score = -Negamax(pos, d - 1, -beta, -alpha, 1, 0, rootSS + 1, childPv);
                 }
             }
 
@@ -2198,14 +2311,19 @@ static Move SearchRootWindowed(Board *pos, int maxDepth, long optTime, const Str
             int floorScore = WdlFloorCp(bestScore, params->tempWdl);
             for (int m = 0; m < numLegal; ++m) {
                 if (m == bestIdx) continue;
+                int mp = pos->board[legalMoves[m].from];
                 if (!MakeMove(pos, legalMoves[m])) continue;
+
+                rootSS->movedPiece = mp;
+                rootSS->moveTo = legalMoves[m].to;
+                rootSS->contHist = (mp >= P && mp <= k) ? ContHist[mp][legalMoves[m].to] : NULL;
 
                 Move childPv[MAX_DEPTH];
                 childPv[0].from = NO_SQ;
-                int score = -Negamax(pos, d - 1, -(bestScore + 1), -(floorScore - 1), 1, 0, childPv);
+                int score = -Negamax(pos, d - 1, -(bestScore + 1), -(floorScore - 1), 1, 0, rootSS + 1, childPv);
                 if (!StopSearch && score >= bestScore + 1) {
                     childPv[0].from = NO_SQ;
-                    score = -Negamax(pos, d - 1, -INF, -(floorScore - 1), 1, 0, childPv);
+                    score = -Negamax(pos, d - 1, -INF, -(floorScore - 1), 1, 0, rootSS + 1, childPv);
                 }
 
                 TakeMove(pos, legalMoves[m]);
@@ -2287,20 +2405,27 @@ static int SearchBestRemainingRootMove(Board *pos, int depth, const Move *legalM
     Move bestChildPv[MAX_DEPTH];
     bestChildPv[0].from = NO_SQ;
 
+    SearchStack *rootSS = &SearchStackBuf[4];
+
     for (int m = 0; m < numLegal; ++m) {
         if (IsMoveInCandidates(legalMoves[m], excluded, numExcluded)) continue;
+        int mp = pos->board[legalMoves[m].from];
         if (!MakeMove(pos, legalMoves[m])) continue;
+
+        rootSS->movedPiece = mp;
+        rootSS->moveTo = legalMoves[m].to;
+        rootSS->contHist = (mp >= P && mp <= k) ? ContHist[mp][legalMoves[m].to] : NULL;
 
         Move childPv[MAX_DEPTH];
         childPv[0].from = NO_SQ;
         int score;
         if (bestIdx == -1) {
-            score = -Negamax(pos, depth - 1, -beta, -alpha, 1, 0, childPv);
+            score = -Negamax(pos, depth - 1, -beta, -alpha, 1, 0, rootSS + 1, childPv);
         } else {
-            score = -Negamax(pos, depth - 1, -alpha - 1, -alpha, 1, 1, childPv);
+            score = -Negamax(pos, depth - 1, -alpha - 1, -alpha, 1, 1, rootSS + 1, childPv);
             if (!StopSearch && score > alpha && score < beta) {
                 childPv[0].from = NO_SQ;
-                score = -Negamax(pos, depth - 1, -beta, -alpha, 1, 0, childPv);
+                score = -Negamax(pos, depth - 1, -beta, -alpha, 1, 0, rootSS + 1, childPv);
             }
         }
 
@@ -2348,11 +2473,17 @@ static Move SearchRootMultiPV(Board *pos, int maxDepth, long optTime, int multiP
     if (numLegal == 0) return empty;
     if (numLegal == 1) {
         CurrentSearchDepth = 1;
-        EvalStack[0] = SqAttacked(pos->king_sq[pos->side], pos->side ^ 1, pos) ? -INF : Evaluate(pos);
+        ResetSearchStack();
+        SearchStack *rootSS = &SearchStackBuf[4];
+        rootSS->staticEval = SqAttacked(pos->king_sq[pos->side], pos->side ^ 1, pos) ? -INF : Evaluate(pos);
+        int mp = pos->board[legalMoves[0].from];
         if (MakeMove(pos, legalMoves[0])) {
+            rootSS->movedPiece = mp;
+            rootSS->moveTo = legalMoves[0].to;
+            rootSS->contHist = (mp >= P && mp <= k) ? ContHist[mp][legalMoves[0].to] : NULL;
             Move childPv[MAX_DEPTH];
             childPv[0].from = NO_SQ;
-            int score = -Negamax(pos, 0, -INF, INF, 1, 0, childPv);
+            int score = -Negamax(pos, 0, -INF, INF, 1, 0, rootSS + 1, childPv);
             TakeMove(pos, legalMoves[0]);
             if (!StopSearch) {
                 long t = GetTimeMs() - StartTime;
@@ -2383,7 +2514,8 @@ static Move SearchRootMultiPV(Board *pos, int maxDepth, long optTime, int multiP
 
     for (int d = 1; d <= maxDepth; ++d) {
         CurrentSearchDepth = d;
-        EvalStack[0] = rootEval;
+        ResetSearchStack();
+        SearchStackBuf[4].staticEval = rootEval;
         SortMovesByScore(legalMoves, moveOrderScores, numLegal);
 
         RootCandidate currentCands[MAX_MOVES];
@@ -2504,9 +2636,9 @@ void SearchPosition(Board *pos, int depth, int wtime, int btime, int winc, int b
         EnsureAccumulatorUpdated(pos, BLACK);
     }
 
-    // Reset killer moves and eval stack between positions
+    // Reset killer moves and search stack between positions
     memset(KillerMoves, 0, sizeof(KillerMoves));
-    memset(EvalStack, 0, sizeof(EvalStack));
+    ResetSearchStack();
 
     // Scale history scores down between searches to give priority to recent cutoffs
     for (int s = 0; s < 2; s++)
@@ -2616,7 +2748,8 @@ void SearchPosition(Board *pos, int depth, int wtime, int btime, int winc, int b
 
         while (1) {
             pvLine[0].from = NO_SQ;
-            score = Negamax(pos, d, alpha, beta, 0, 0, pvLine);
+            ResetSearchStack();
+            score = Negamax(pos, d, alpha, beta, 0, 0, &SearchStackBuf[4], pvLine);
             if (StopSearch) break;
 
             if (score <= alpha) {
@@ -2825,6 +2958,8 @@ void RunDataGen(int numGames, int maxPlies, int searchDepth, const char *outFile
         }
         memset(KillerMoves, 0, sizeof(KillerMoves));
         memset(History, 0, sizeof(History));
+        memset(ContHist, 0, sizeof(ContHist));
+        memset(CapHist, 0, sizeof(CapHist));
 
         ParseFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", &gPos);
 
@@ -2868,7 +3003,8 @@ void RunDataGen(int numGames, int maxPlies, int searchDepth, const char *outFile
                 pvLine[0].from = NO_SQ;
                 StopSearch = 0;
                 gPos.ply = 0;
-                score = Negamax(&gPos, d, -INF, INF, 1, 0, pvLine);
+                ResetSearchStack();
+                score = Negamax(&gPos, d, -INF, INF, 1, 0, &SearchStackBuf[4], pvLine);
                 if (pvLine[0].from != NO_SQ) {
                     bestMove = pvLine[0];
                 }
