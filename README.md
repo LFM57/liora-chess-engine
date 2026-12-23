@@ -6,7 +6,7 @@
 
 **Liora** is a fast, open-source UCI chess engine written in C (~3100 Elo unofficial, NNUE-powered). It works with popular chess GUIs such as Cutechess, Arena, BanksiaGUI, and Nibbler, and supports calibrated Elo strength limiting (`1200`–`3100`) alongside 6 distinct playing personalities.
 
-Flagship [v12.0 F](https://github.com/LFM57/liora-chess-engine/releases/tag/v12.0_F) introduced a rebuilt `(768 -> 256)x2 -> 1` SCReLU NNUE scoring $`+432.7 \pm 33.0`$ Elo over [v11.13 C](https://github.com/LFM57/liora-chess-engine/releases/tag/v11.13_C) HCE, following [v11.13 C](https://github.com/LFM57/liora-chess-engine/releases/tag/v11.13_C)'s $`+84.3 \pm 17.9`$ Elo gain over [v11.0 F](https://github.com/LFM57/liora-chess-engine/releases/tag/v11.0_F) ($`2569 \pm 18`$ official [CCRL Blitz Rating](https://computerchess.org.uk/404/cgi/engine_details.cgi?eng=Liora%2011.0%20F%2064-bit)).
+Flagship [v12.0 F](https://github.com/LFM57/liora-chess-engine/releases/tag/v12.0_F) introduced a rebuilt of the NNUE scoring $`+432.7 \pm 33.0`$ Elo over [v11.13 C](https://github.com/LFM57/liora-chess-engine/releases/tag/v11.13_C) HCE, following [v11.13 C](https://github.com/LFM57/liora-chess-engine/releases/tag/v11.13_C)'s $`+84.3 \pm 17.9`$ Elo gain over [v11.0 F](https://github.com/LFM57/liora-chess-engine/releases/tag/v11.0_F) ($`2569 \pm 18`$ official [CCRL Blitz Rating](https://computerchess.org.uk/404/cgi/engine_details.cgi?eng=Liora%2011.0%20F%2064-bit)), bringing the engine's <mark>estimated Elo to ~3100</mark> (unofficial). 
 
 ---
 
